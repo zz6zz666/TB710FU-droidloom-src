@@ -384,7 +384,7 @@ fn execute(args: Args) -> Result<()> {
         ) {
             android::TASK_BACKEND_TARGETS
         } else {
-            &["services", "libinputflinger"]
+            &["libinputflinger"]
         };
         return android::build_targets(&repo, &source, &out, &work, &work, product, jobs, targets);
     }

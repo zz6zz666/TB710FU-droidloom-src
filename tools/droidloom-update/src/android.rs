@@ -931,6 +931,7 @@ pub fn build_targets(
     // Focused audio/framework builds neither rebuild nor record a translator
     // artifact. Keep existing translator development provenance intact.
     let framework_only = targets == ["services", "libinputflinger"]
+        || targets == ["libinputflinger"]
         || targets == ["surfaceflinger", "libgui"]
         || targets == TASK_BACKEND_TARGETS;
     let audio_only = targets == AUDIO_TARGETS;
@@ -1042,13 +1043,15 @@ pub fn build_targets(
             write(&destination, fs::read(repo.join(relative))?)?;
         }
     }
-    crate::native_bridge::prepare_build(
-        source,
-        &vendor,
-        inputs,
-        native_bridge_source.is_some(),
-        &mut p,
-    )?;
+    if native_bridge_source.is_some() {
+        crate::native_bridge::prepare_build(
+            source,
+            &vendor,
+            inputs,
+            true,
+            &mut p,
+        )?;
+    }
     let mesa = vendor.join("mesa3d");
     fs::create_dir_all(&mesa)?;
     run(Command::new("rsync")
