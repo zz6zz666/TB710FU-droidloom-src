@@ -244,6 +244,7 @@ mod tests {
             product: "droidloom_nx809j".into(),
             name: Some("nx809j".into()),
             chassis: Some("handset".into()),
+            extra_properties: Vec::new(),
         }
     }
 
@@ -314,6 +315,7 @@ mod tests {
             product: "droidloom".into(),
             name: None,
             chassis: None,
+            extra_properties: Vec::new(),
         };
         let input = "# identity\nro.product.model=Droidloom\nro.debuggable=1\n ro.debuggable = 1\nro.secure=0\ntraced.relay_producer_port=\n";
         let result = product_properties(input, &identity);
@@ -331,6 +333,75 @@ mod tests {
     }
 
     #[test]
+    fn configured_xiaomi_identity_pins_product_fingerprint_and_build_words() {
+        let identity = Identity {
+            model: "25091RP04C".into(),
+            maker: Some("Xiaomi".into()),
+            device: "piano".into(),
+            product: "piano".into(),
+            name: Some("zz6zz666".into()),
+            chassis: Some("tablet".into()),
+            extra_properties: Vec::new(),
+        };
+        let input = "ro.build.id=CP2A.260605.016\n\
+            ro.build.version.incremental=15885347\n\
+            ro.build.version.release=17\n\
+            ro.build.version.sdk=37\n\
+            ro.build.version.security_patch=2026-06-05\n\
+            ro.build.flavor=aosp_cf_arm64_only_phone-userdebug\n\
+            ro.build.description=aosp_cf_arm64_only_phone-userdebug 17 CP2A.260605.016 15885347 test-keys\n\
+            ro.build.display.id=aosp_cf_arm64_only_phone-userdebug 17 CP2A.260605.016 15885347 test-keys\n\
+            ro.build.tags=test-keys\n\
+            ro.build.type=userdebug\n\
+            ro.build.fingerprint=generic/aosp_cf_arm64_only_phone/vsoc_arm64_only:17/CP2A.260605.016/15885347:userdebug/test-keys\n\
+            ro.product.build.fingerprint=generic/aosp_cf_arm64_only_phone/vsoc_arm64_only:17/CP2A.260605.016/15885347:userdebug/test-keys\n\
+            ro.product.model=Cuttlefish arm64 phone\n\
+            ro.product.product.model=Cuttlefish arm64 phone\n\
+            ro.product.manufacturer=Lenovo\n\
+            ro.product.product.manufacturer=Google\n\
+            ro.product.brand=Lenovo\n\
+            ro.product.product.brand=generic\n\
+            ro.product.device=vsoc_arm64_only\n\
+            ro.product.product.device=vsoc_arm64_only\n\
+            ro.build.product=vsoc_arm64_only\n\
+            ro.product.name=aosp_cf_arm64_only_phone\n\
+            ro.product.product.name=aosp_cf_arm64_only_phone\n";
+        let result = product_properties(&release_properties(input, &identity), &identity);
+        assert!(result.contains("ro.build.id=CP2A.260605.016\n"));
+        assert!(result.contains("ro.build.version.incremental=15885347\n"));
+        assert!(result.contains("ro.build.version.release=17\n"));
+        assert!(result.contains("ro.build.version.sdk=37\n"));
+        assert!(result.contains("ro.build.version.security_patch=2026-06-05\n"));
+        assert!(result.contains("ro.build.type=user\n"));
+        assert!(result.contains("ro.build.tags=release-keys\n"));
+        assert!(result.contains("ro.build.flavor=piano-user\n"));
+        assert!(result.contains(
+            "ro.build.description=piano-user 17 CP2A.260605.016 15885347 release-keys\n"
+        ));
+        assert!(result.contains(
+            "ro.build.display.id=piano-user 17 CP2A.260605.016 15885347 release-keys\n"
+        ));
+        assert!(result.contains(
+            "ro.build.fingerprint=Xiaomi/piano/piano:17/CP2A.260605.016/15885347:user/release-keys\n"
+        ));
+        assert!(result.contains(
+            "ro.product.build.fingerprint=Xiaomi/piano/piano:17/CP2A.260605.016/15885347:user/release-keys\n"
+        ));
+        assert!(result.contains("ro.product.model=25091RP04C\n"));
+        assert!(result.contains("ro.product.product.model=25091RP04C\n"));
+        assert!(result.contains("ro.product.manufacturer=Xiaomi\n"));
+        assert!(result.contains("ro.product.product.manufacturer=Xiaomi\n"));
+        assert!(result.contains("ro.product.brand=Xiaomi\n"));
+        assert!(result.contains("ro.product.product.brand=Xiaomi\n"));
+        assert!(result.contains("ro.product.device=piano\n"));
+        assert!(result.contains("ro.product.product.device=piano\n"));
+        assert!(result.contains("ro.build.product=piano\n"));
+        assert!(result.contains("ro.product.name=piano\n"));
+        assert!(result.contains("ro.product.product.name=piano\n"));
+        assert_eq!(product_properties(&result, &identity), result);
+    }
+
+    #[test]
     fn overlays_preserve_base_files_and_skip_absolute_links() {
         let identity = Identity {
             model: "Droidloom".into(),
@@ -339,6 +410,7 @@ mod tests {
             product: "droidloom".into(),
             name: None,
             chassis: None,
+            extra_properties: Vec::new(),
         };
         let temporary = tempfile::tempdir().unwrap();
         let root = temporary.path().join("root");
