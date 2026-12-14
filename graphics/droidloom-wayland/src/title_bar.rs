@@ -13,7 +13,7 @@ use droidloom_window_policy::LogicalSize;
 use sctk_adwaita::{AdwaitaFrame, FrameConfig};
 use smithay_client_toolkit::compositor::CompositorState;
 use smithay_client_toolkit::reexports::csd_frame::{
-    CursorIcon, DecorationsFrame, FrameAction, FrameClick, ResizeEdge,
+    CursorIcon, DecorationsFrame, FrameAction, FrameClick, ResizeEdge, WindowState,
 };
 use smithay_client_toolkit::seat::pointer::{
     BTN_LEFT, BTN_RIGHT, PointerData, PointerEvent, PointerEventKind, ThemeSpec, ThemedPointer,
@@ -81,7 +81,12 @@ impl TitleBars {
         .inspect_err(|error| eprintln!("Droidloom: no title bar: {error}"))
         .ok()?;
         frame.set_title(title);
-        Some(TitleBar { frame, shown: None })
+        Some(TitleBar {
+            frame,
+            shown: None,
+            portrait: false,
+            hide_bar: false,
+        })
     }
 }
 
@@ -89,6 +94,10 @@ pub struct TitleBar {
     frame: AdwaitaFrame<App>,
     /// The content size and scale the frame was laid out for.
     shown: Option<(LogicalSize, u32)>,
+    /// The compositor gave the window a taller than wide content size.
+    portrait: bool,
+    /// The title bar is currently hidden.
+    hide_bar: bool,
 }
 
 impl TitleBar {
@@ -96,12 +105,29 @@ impl TitleBar {
     pub fn content(&mut self, configure: &WindowConfigure) -> (Option<u32>, Option<u32>) {
         self.frame.update_wm_capabilities(configure.capabilities);
         self.frame.update_state(configure.state);
+        self.sync_visibility(configure);
         let (width, height) = configure.new_size;
         let height = height.map(|height| self.frame.subtract_borders(NonZeroU32::MIN, height).1);
         (
             width.map(NonZeroU32::get),
             height.map(|height| height.map_or(1, NonZeroU32::get)),
         )
+    }
+
+    /// A maximized window, and a phone-sized portrait window, belong to
+    /// Android alone: no title bar and no border above or around them.
+    fn sync_visibility(&mut self, configure: &WindowConfigure) {
+        if let (Some(width), Some(height)) = configure.new_size {
+            self.portrait = height > width;
+        }
+        let hide = configure.state.contains(WindowState::MAXIMIZED) || self.portrait;
+        if hide != self.hide_bar {
+            self.hide_bar = hide;
+            let mut config = FrameConfig::auto();
+            config.hide_titlebar = hide;
+            config.hide_border = hide;
+            self.frame.set_config(config);
+        }
     }
 
     pub fn bounds(&self, (width, height): (u32, u32)) -> (u32, u32) {
@@ -130,7 +156,10 @@ impl TitleBar {
     }
 
     fn redraw(&mut self) {
-        if self.shown.is_some() && self.frame.is_dirty() {
+        // Redraw on every configure, not only when dirty: a window that comes
+        // back from the overview or the dock keeps a stale, blank frame
+        // otherwise.
+        if self.shown.is_some() && !self.hide_bar {
             self.frame.draw();
         }
     }
