@@ -20,6 +20,7 @@ Lenovo TB710FU（SM8650，Ubuntu 26.04 arm64，GNOME 50 Wayland）上使用的 D
 | `c3a6ba7` | droidloom: forward complete stylus state to Android |
 | `d1299e0` | droidloom-input: receive 64-byte stylus records |
 | `fa9d664` | droidloom-update: trim framework-build for ARM64 stylus rebuilds |
+| `5c60751` | identity: allow an identity override file for cells |
 
 标题栏部分（88a6118–1a9a837）与 `D:\TB710FU-droidloom\tb-android-window-controls-backup-2026-12-14`
 记录一致。手写笔部分（3351420–d1299e0）把 Linux Wayland `zwp_tablet_v2` 事件完整接到
@@ -41,6 +42,80 @@ Android 输入栈：
 `--native-bridge-source` 时不调用 `native_bridge::prepare_build`（避免访问稀疏树里
 不存在的 `frameworks/libs/binary_translation`），并让默认 `framework-build` 只构建
 `libinputflinger` 而不带 `services.jar`。
+
+### 机型身份（Xiaomi Pad 8 Pro）
+
+记录见 `D:\TB710FU-droidloom\Droidloom-机型身份修改记录.md`。分支在 `5c60751` 中加入
+`/etc/droidloom/identity.conf` 覆盖能力，配置模板为
+`tb710fu/identity/xiaomi-pad-8-pro.conf`，目标 `getprop` 与记录一致：
+
+| 属性 | 值 |
+|---|---|
+| `ro.product.brand` / `ro.product.manufacturer` | `Xiaomi` |
+| `ro.product.model` | `25091RP04C` |
+| `ro.product.device` / `ro.product.name` | `piano` |
+| `ro.product.board` | `sun` |
+| `ro.product.marketname` | `Xiaomi Pad 8 Pro` |
+| `ro.build.characteristics` | `tablet` |
+| `ro.build.version.release` / `sdk` / `security_patch` | `17` / `37` / `2026-06-05` |
+| `ro.build.fingerprint` | `Xiaomi/piano/piano:17/CP2A.260605.016/15885347:user/release-keys` |
+
+原记录在较早的 supervisor 上通过改 `product.img`、systemd drop-in 绑定伪设备树文件以及
+`LD_PRELOAD` 垫片实现；`v0.1.0-66` 已含 `acf3f62`（在所有分区 `build.prop` 投影主机
+身份并归一化指纹），会覆盖镜像中的 `ro.product.device`/`name` 与指纹，所以旧做法在 66 上
+不能得到记录值。本分支不改 `product.img`、不安装 LD_PRELOAD 垫片与包装脚本：
+`identity.rs` 读取 `/etc/droidloom/identity.conf` 覆盖 `model`/`manufacturer`/
+`device`/`name`/`chassis`，并用 `property.*` 附加 `ro.product.board`、
+`ro.product.marketname`、`ro.build.characteristics`；构建版本字段保持 release 66 原生
+值（Android 17 / `CP2A.260605.016` / `15885347`），指纹与 `ro.build.flavor`/
+`description`/`display.id` 由 `app_properties.rs` 按 `Xiaomi/piano/piano` 与
+`piano-user` 归一化。没有该配置文件时仍完全按主机设备树与 hostname 推导。
+
+构建并安装（平板）：
+
+```bash
+# 仓库根目录；产物为 target/release/droidloom-supervisor
+cargo build --locked --release -p droidloom-supervisor --bin droidloom-supervisor
+# 备份当前 supervisor 以便回滚
+cp -a /usr/bin/droidloom-supervisor /usr/bin/droidloom-supervisor.before-identity
+install -m0755 target/release/droidloom-supervisor /usr/bin/droidloom-supervisor
+install -d -m0755 /etc/droidloom
+install -m0644 tb710fu/identity/xiaomi-pad-8-pro.conf /etc/droidloom/identity.conf
+```
+
+新存储：Keystore 的 key blob 与创建存储时的构建身份/指纹绑定，修改指纹后旧存储会报
+`INVALID_KEY_BLOB`、user 0 停在 `RUNNING_LOCKED`；旧存储保留不动，按记录新建目录并切换
+`data_dir`（父目录 root:root 0700，`data`/`metadata` 0755）：
+
+```bash
+NEW=/var/lib/droidloom/users/1000/host-storage-YYYYMMDD
+install -d -o root -g root -m0700 "$NEW"
+install -d -o root -g root -m0755 "$NEW/data" "$NEW/metadata"
+python3 -I - "$NEW" /etc/droidloom/cell.json [ /etc/droidloom/cell-oem.json ] <<'PY'
+import json, sys
+new = sys.argv[1]
+for path in sys.argv[2:]:
+    with open(path) as f:
+        spec = json.load(f)
+    spec["data_dir"] = new
+    with open(path, "w") as f:
+        json.dump(spec, f, indent=2)
+PY
+```
+
+然后重启：先停用户级 `droidloom.service` 与 `droidloomd.service`，装好配置后
+`systemctl start droidloomd.service`，再启动用户级 `droidloom.service`，用记录中的
+`nsenter -t "$(pgrep -f '^zygote64$' | head -1)" -m -u -i -p -- getprop` 核对上表。
+若平板仍留有原记录的 `/etc/systemd/system/droidloomd.service.d/60-tb710fu-dt-model.conf`、
+`/usr/local/libexec/tb710fu-droidloom-dtmodel/run`、`/usr/local/lib/tb710fu-dtmodel.so`、
+`/usr/bin/droidloom-supervisor.real-tb710fu`，可删除或还原，本配置不再需要它们。
+
+回滚：删除 `/etc/droidloom/identity.conf`，用
+`/usr/bin/droidloom-supervisor.before-identity`（或发行版包）恢复
+`/usr/bin/droidloom-supervisor`，把 `cell.json`（及存在的 `cell-oem.json`）的
+`data_dir` 指回原存储（例如 `host-storage-20261214-66`），再重启服务。
+`ro.build.characteristics=tablet` 不会带来左右分栏；平行视界是系统级功能，Droidloom
+未提供。原记录中的输入法合成问题不属于机型身份改动。
 
 ## 归档产物
 
@@ -131,6 +206,8 @@ runuser -u zz6zz666 -- env XDG_RUNTIME_DIR=/run/user/1000 \
    `fetch_parallel.py`（`tools/`）的并行/重试思路，注意其中路径仍是旧的
    `/root/droidloom-build`，使用前改为当前工作区路径。
 4. 重新生成并更新 `D:\TB710FU-droidloom\tb-android-stylus-backup-*` 归档与校验值。
+5. 身份覆盖：cherry-pick `5c60751`，保留 `/etc/droidloom/identity.conf`，并在每次
+   `pacman` 升级后重新安装本分支构建的 `/usr/bin/droidloom-supervisor`（发行版包会覆盖它）。
 
 ## 已知限制
 

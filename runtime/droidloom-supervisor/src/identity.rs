@@ -544,4 +544,45 @@ mod tests {
             vec![("ro.product.board".to_owned(), "b".to_owned())]
         );
     }
+
+    #[test]
+    fn tracked_xiaomi_pad_8_pro_config_matches_the_recorded_identity() {
+        let mut identity = Identity {
+            model: "Lenovo TB710FU".into(),
+            maker: None,
+            device: "tb710fu".into(),
+            product: "droidloom_tb710fu".into(),
+            name: Some("zz6zz666".into()),
+            chassis: Some("tablet".into()),
+            extra_properties: Vec::new(),
+        };
+        apply_config(
+            &mut identity,
+            include_str!("../../../tb710fu/identity/xiaomi-pad-8-pro.conf"),
+        );
+        assert_eq!(identity.model, "25091RP04C");
+        assert_eq!(identity.brand(), "Xiaomi");
+        assert_eq!(identity.device, "piano");
+        assert_eq!(identity.product, "piano");
+        let properties = product_properties("", &identity);
+        for line in [
+            "ro.product.model=25091RP04C",
+            "ro.product.product.model=25091RP04C",
+            "ro.product.manufacturer=Xiaomi",
+            "ro.product.product.manufacturer=Xiaomi",
+            "ro.product.brand=Xiaomi",
+            "ro.product.product.brand=Xiaomi",
+            "ro.product.device=piano",
+            "ro.product.product.device=piano",
+            "ro.build.product=piano",
+            "ro.product.name=piano",
+            "ro.product.product.name=piano",
+            "ro.product.board=sun",
+            "ro.product.marketname=Xiaomi Pad 8 Pro",
+            "ro.build.characteristics=tablet",
+            "ro.droidloom.chassis=tablet",
+        ] {
+            assert!(properties.contains(&format!("{line}\n")), "{line}");
+        }
+    }
 }
