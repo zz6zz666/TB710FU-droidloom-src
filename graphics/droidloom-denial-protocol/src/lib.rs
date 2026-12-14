@@ -570,6 +570,33 @@ pub enum InputEvent {
         /// Normalized pressure from zero through 65,535.
         pressure: u16,
     },
+    /// One complete tablet-tool update: contact, hover or button state.
+    Stylus {
+        /// Tool operation.
+        action: StylusAction,
+        /// Contact identity while touching; direct-input pointer otherwise.
+        pointer_id: u32,
+        /// Logical x coordinate in signed 16.16 fixed point.
+        x_fixed: i32,
+        /// Logical y coordinate in signed 16.16 fixed point.
+        y_fixed: i32,
+        /// Normalized pressure from zero through 65,535.
+        pressure: u16,
+        /// Normalized distance from the surface from zero through 65,535.
+        distance: u16,
+        /// X tilt in hundredths of a degree.
+        tilt_x: i16,
+        /// Y tilt in hundredths of a degree.
+        tilt_y: i16,
+        /// Z rotation in hundredths of a degree.
+        rotation: i16,
+        /// Android `ToolType` value.
+        tool: u8,
+        /// Android button-state bitmask.
+        buttons: u8,
+        /// Button whose press/release action changed, if any.
+        action_button: u8,
+    },
     /// One wheel or touchpad scroll at a pointer position.
     Scroll {
         /// Logical x coordinate in signed 16.16 fixed point.
@@ -609,6 +636,30 @@ pub enum TouchAction {
     Up = 2,
     /// Gesture stream cancelled by host policy.
     Cancel = 3,
+}
+
+/// Tablet-tool operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum StylusAction {
+    /// Tip contact starts.
+    Down = 0,
+    /// Tip contact moves or changes axes.
+    Motion = 1,
+    /// Tip contact ends.
+    Up = 2,
+    /// Active contact is cancelled by host policy.
+    Cancel = 3,
+    /// Tool enters proximity.
+    HoverEnter = 4,
+    /// Tool moves or changes axes while hovering.
+    HoverMove = 5,
+    /// Tool leaves proximity or begins touching.
+    HoverExit = 6,
+    /// A stylus button was pressed.
+    ButtonPress = 7,
+    /// A stylus button was released.
+    ButtonRelease = 8,
 }
 
 /// Key operation.
@@ -2395,6 +2446,10 @@ impl Writer {
         self.bytes.extend_from_slice(&value.to_le_bytes());
     }
 
+    fn i16(&mut self, value: i16) {
+        self.bytes.extend_from_slice(&value.to_le_bytes());
+    }
+
     fn u64(&mut self, value: u64) {
         self.bytes.extend_from_slice(&value.to_le_bytes());
     }
@@ -2441,6 +2496,10 @@ impl<'a> Reader<'a> {
 
     fn i32(&mut self) -> Result<i32, WireError> {
         Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+
+    fn i16(&mut self) -> Result<i16, WireError> {
+        Ok(i16::from_le_bytes(self.take(2)?.try_into().unwrap()))
     }
 
     fn u64(&mut self) -> Result<u64, WireError> {
@@ -2674,6 +2733,34 @@ fn encode_input(payload: &mut Writer, event: InputEvent) {
             payload.i32(vertical_fixed);
             payload.i32(horizontal_fixed);
         }
+        InputEvent::Stylus {
+            action,
+            pointer_id,
+            x_fixed,
+            y_fixed,
+            pressure,
+            distance,
+            tilt_x,
+            tilt_y,
+            rotation,
+            tool,
+            buttons,
+            action_button,
+        } => {
+            payload.u8(4);
+            payload.u8(action as u8);
+            payload.u32(pointer_id);
+            payload.i32(x_fixed);
+            payload.i32(y_fixed);
+            payload.u16(pressure);
+            payload.u16(distance);
+            payload.i16(tilt_x);
+            payload.i16(tilt_y);
+            payload.i16(rotation);
+            payload.u8(tool);
+            payload.u8(buttons);
+            payload.u8(action_button);
+        }
     }
 }
 
@@ -2699,6 +2786,20 @@ fn decode_input(payload: &mut Reader<'_>) -> Result<InputEvent, WireError> {
             y_fixed: payload.i32()?,
             vertical_fixed: payload.i32()?,
             horizontal_fixed: payload.i32()?,
+        }),
+        4 => Ok(InputEvent::Stylus {
+            action: decode_stylus_action(payload.u8()?)?,
+            pointer_id: payload.u32()?,
+            x_fixed: payload.i32()?,
+            y_fixed: payload.i32()?,
+            pressure: payload.u16()?,
+            distance: payload.u16()?,
+            tilt_x: payload.i16()?,
+            tilt_y: payload.i16()?,
+            rotation: payload.i16()?,
+            tool: payload.u8()?,
+            buttons: payload.u8()?,
+            action_button: payload.u8()?,
         }),
         value => Err(WireError::InvalidEnum {
             field: "input event",
@@ -2893,6 +2994,17 @@ decode_enum!(decode_touch_action, u8 => TouchAction, "touch action", {
     1 => TouchAction::Motion,
     2 => TouchAction::Up,
     3 => TouchAction::Cancel,
+});
+decode_enum!(decode_stylus_action, u8 => StylusAction, "stylus action", {
+    0 => StylusAction::Down,
+    1 => StylusAction::Motion,
+    2 => StylusAction::Up,
+    3 => StylusAction::Cancel,
+    4 => StylusAction::HoverEnter,
+    5 => StylusAction::HoverMove,
+    6 => StylusAction::HoverExit,
+    7 => StylusAction::ButtonPress,
+    8 => StylusAction::ButtonRelease,
 });
 decode_enum!(decode_key_action, u8 => KeyAction, "key action", {
     0 => KeyAction::Down,
@@ -3278,6 +3390,20 @@ mod tests {
                 y_fixed: 20 << 16,
                 vertical_fixed: -(1 << 15),
                 horizontal_fixed: 0,
+            },
+            InputEvent::Stylus {
+                action: StylusAction::HoverMove,
+                pointer_id: 9,
+                x_fixed: 10 << 16,
+                y_fixed: 20 << 16,
+                pressure: 32_768,
+                distance: 16_384,
+                tilt_x: -1250,
+                tilt_y: 2375,
+                rotation: 0,
+                tool: 2,
+                buttons: 0b0110_0000,
+                action_button: 0b0010_0000,
             },
         ] {
             round_trip_denial(&DenialMessage::Input {

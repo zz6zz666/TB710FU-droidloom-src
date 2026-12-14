@@ -55,7 +55,8 @@ use droidloom_denial_endpoint::{
 use droidloom_denial_ipc::IpcError;
 use droidloom_denial_protocol::{
     AcceptedWireFrame, BufferId, BufferMetadata, FormatModifier, FrameId, InputEvent, KeyAction,
-    PlaneMetadata, TaskObjectId, TouchAction, Transform, Visibility, presentation_flag,
+    PlaneMetadata, StylusAction, TaskObjectId, TouchAction, Transform, Visibility,
+    presentation_flag,
 };
 use droidloom_syncobj::{SyncobjDevice, WaylandTimeline};
 use droidloom_window_policy::{LogicalSize, SessionMode, WindowPolicyPaths, WindowPolicyStore};
@@ -441,10 +442,8 @@ fn waits_for_clipboard(event: &InputEvent, has_deferred_input: bool) -> bool {
             action: TouchAction::Cancel,
             ..
         } => false,
-        InputEvent::Touch {
-            pointer_id: stylus::PEN_CONTACT_ID,
-            ..
-        } => has_deferred_input,
+        InputEvent::Stylus { .. } => has_deferred_input,
+        InputEvent::Touch { .. } => true,
         _ => true,
     }
 }
@@ -458,7 +457,12 @@ fn clear_contact_state(
 ) {
     *pointer = None;
     touches.clear();
-    deferred.retain(|(_, event, _)| !matches!(event, InputEvent::Touch { .. }));
+    deferred.retain(|(_, event, _)| {
+        !matches!(
+            event,
+            InputEvent::Touch { .. } | InputEvent::Stylus { .. }
+        )
+    });
 }
 
 struct App {
@@ -2559,6 +2563,7 @@ impl App {
 
     fn clear_contacts(&mut self) {
         self.stylus.active = None;
+        self.stylus.hover = None;
         clear_contact_state(
             &mut self.pointer_contact,
             &mut self.touch_contacts,
@@ -2764,10 +2769,40 @@ impl App {
             }
             return Ok(true);
         }
-        self.endpoint
+        let endpoint = self
+            .endpoint
             .as_ref()
-            .ok_or(PresenterError::Configuration("endpoint is absent"))?
-            .send_input(object, self.next_input_serial, timestamp, event)?;
+            .ok_or(PresenterError::Configuration("endpoint is absent"))?;
+        let event = match event {
+            InputEvent::Stylus {
+                action,
+                pointer_id,
+                x_fixed,
+                y_fixed,
+                pressure,
+                ..
+            } => match action {
+                StylusAction::Down | StylusAction::Motion | StylusAction::Up | StylusAction::Cancel => {
+                    let action = match action {
+                        StylusAction::Down => TouchAction::Down,
+                        StylusAction::Motion => TouchAction::Motion,
+                        StylusAction::Up => TouchAction::Up,
+                        StylusAction::Cancel => TouchAction::Cancel,
+                        _ => unreachable!(),
+                    };
+                    InputEvent::Touch {
+                        action,
+                        pointer_id,
+                        x_fixed,
+                        y_fixed,
+                        pressure,
+                    }
+                }
+                _ => return Ok(false),
+            },
+            other => other,
+        };
+        endpoint.send_input(object, self.next_input_serial, timestamp, event)?;
         Ok(true)
     }
 
@@ -4397,7 +4432,7 @@ fn run() -> Result<(), PresenterError> {
         input_timestamps: input_time::Timestamps::new(globals.bind(&qh, 1..=1, ()).ok()),
         next_buffer_id: 0,
         next_input_serial: 0,
-        direct_input: input::DirectInput::default(),
+        direct_input: input::DirectInput::installed(),
         socket_path,
         fatal: None,
     };

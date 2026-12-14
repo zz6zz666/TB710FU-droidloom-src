@@ -136,6 +136,16 @@ impl State {
         if self.recovering && !self.reset() {
             return Err("Android cancellation still rejected");
         }
+        if let Some(undo) = self.engine.stylus_move_checkpoint(sample) {
+            if let Some(event) = self.engine.process(sample)? {
+                if !self.dispatch_routed(&event) {
+                    self.engine.restore_move(sample, undo);
+                    self.recovering = true;
+                    return Err("Android input dispatch rejected");
+                }
+            }
+            return Ok(());
+        }
         let mut next = self.engine.clone();
         if let Some(event) = next.process(sample)? {
             if !self.dispatch_routed(&event) {
@@ -606,7 +616,7 @@ fn ready_now(wake: &SeqPacket) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use droidloom_input_protocol::{encode_key, encode_touch};
+    use droidloom_input_protocol::{encode_key, encode_stylus, encode_touch, StylusAction};
     use std::{
         sync::{
             atomic::{AtomicUsize, Ordering},
@@ -678,6 +688,9 @@ mod tests {
         let held = verifier.pointers.entry(event.display).or_default();
         let action = event.action & 0xff;
         let index = usize::try_from(event.action >> 8).unwrap();
+        if matches!(action, 7 | 9 | 10 | 11 | 12) {
+            return count >= 1;
+        }
         match action {
             0 if held.is_empty() && ids.len() == 1 => *held = ids,
             5 if index < count => {
@@ -747,6 +760,88 @@ mod tests {
             },
         }
     }
+    #[test]
+    fn stylus_and_finger_keep_their_full_tool_state_and_lifecycle() {
+        use droidloom_input_protocol::{decode, Record};
+        let mut verifier = Verifier::default();
+        let mut state = verified_state(&mut verifier);
+        let pen = |action, pressure, x| {
+            let bytes = encode_stylus(
+                0,
+                42,
+                105,
+                action,
+                31,
+                x << 16,
+                0,
+                pressure,
+                32768,
+                -1250,
+                2375,
+                0,
+                2,
+                0b0110_0000,
+                0b0010_0000,
+                7,
+            )
+            .unwrap();
+            let Record::Input(sample) = decode(&bytes).unwrap() else {
+                panic!("input")
+            };
+            sample
+        };
+        state.process(sample(2, 0)).unwrap();
+        for (action, pressure) in [
+            (StylusAction::Down as u8, 128_u16),
+            (StylusAction::Motion as u8, 10000),
+            (StylusAction::Motion as u8, 60000),
+            (StylusAction::Motion as u8, 1024),
+        ] {
+            state.process(pen(action, pressure, 7)).unwrap();
+            let event = verifier.events.last().unwrap();
+            assert_eq!(event.stylus_ids, 1_u32 << 31);
+            assert_eq!(event.count, 2);
+            assert_eq!(event.pointers[0].id, 2);
+            assert_eq!(event.pointers[0].pressure, 1.0);
+            assert_eq!(event.pointers[1].pressure, f32::from(pressure) / 65535.0);
+            assert_eq!(event.tool_type, 2);
+            assert_eq!(event.button_state, 0b0110_0000);
+            assert_eq!(event.distance, 32768.0 / 65535.0);
+        }
+        // Hover actions leave the finger gesture untouched and carry tilt.
+        state
+            .process(pen(StylusAction::HoverEnter as u8, 0, 7))
+            .unwrap();
+        let hover = verifier.events.last().unwrap();
+        assert_eq!(hover.action, 9);
+        assert_eq!(hover.action_button, 0);
+        assert!(hover.tilt > 0.0 && hover.orientation.abs() <= std::f32::consts::PI);
+        state
+            .process(pen(StylusAction::ButtonPress as u8, 0, 7))
+            .unwrap();
+        let press = verifier.events.last().unwrap();
+        assert_eq!(press.action, 11);
+        assert_eq!(press.action_button, 0b0010_0000);
+        // A rejected MOVE must not leak its newer position into CANCEL.
+        verifier.pointers.get_mut(&0).unwrap().insert(17);
+        assert!(state.process(pen(StylusAction::Motion as u8, 3000, 99)).is_err());
+        verifier.pointers.get_mut(&0).unwrap().remove(&17);
+        assert!(state.reset());
+        let end = verifier.events.last().unwrap();
+        assert_eq!(end.action, 3);
+        assert_eq!(end.stylus_ids, 1_u32 << 31);
+        assert_eq!(end.pointers[1].x, 7.0);
+        state
+            .process(pen(StylusAction::Down as u8, 100, 2))
+            .unwrap();
+        state.process(pen(StylusAction::Up as u8, 0, 2)).unwrap();
+        let up = verifier.events.last().unwrap();
+        assert_eq!(up.stylus_ids, 1_u32 << 31);
+        assert_eq!(up.pointers[0].pressure, 0.0);
+        state.process(sample(31, 0)).unwrap();
+        assert_eq!(verifier.events.last().unwrap().stylus_ids, 0);
+    }
+
     #[test]
     fn rejected_cancel_retains_exact_android_pointer_set_until_retry_accepts() {
         let mut verifier = Verifier::default();
@@ -850,7 +945,10 @@ mod tests {
         let _global = GLOBAL_RECEIVER
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert_eq!(std::mem::size_of::<Event>(), 584);
+        assert_eq!(std::mem::offset_of!(Event, stylus_ids), 36);
+        assert_eq!(std::mem::offset_of!(Event, action_button), 40);
+        assert_eq!(std::mem::offset_of!(Event, down_time), 64);
+        assert_eq!(std::mem::size_of::<Event>(), 608);
         let dir = tempfile::tempdir().unwrap();
         let listener = SeqPacketListener::bind(dir.path().join("input")).unwrap();
         let (sender, received) = mpsc::channel::<Event>();

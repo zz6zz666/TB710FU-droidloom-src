@@ -1,7 +1,7 @@
 //! Routed input state, independent of JNI, Binder and Android event objects.
 
 use crate::input_keys::android_keycode;
-use droidloom_input_protocol::{Payload, Sample};
+use droidloom_input_protocol::{Payload, Sample, StylusAction, StylusPayload};
 use std::collections::{BTreeMap, BTreeSet};
 
 const FLAG_CANCELED: i32 = 0x20;
@@ -12,6 +12,16 @@ pub const KIND_KEY: i32 = 2;
 pub const KIND_SCROLL: i32 = 7;
 /// `AMOTION_EVENT_ACTION_SCROLL`.
 const ACTION_SCROLL: i32 = 8;
+/// `AMOTION_EVENT_ACTION_HOVER_MOVE`.
+const ACTION_HOVER_MOVE: i32 = 7;
+/// `AMOTION_EVENT_ACTION_HOVER_ENTER`.
+const ACTION_HOVER_ENTER: i32 = 9;
+/// `AMOTION_EVENT_ACTION_HOVER_EXIT`.
+const ACTION_HOVER_EXIT: i32 = 10;
+/// `AMOTION_EVENT_ACTION_BUTTON_PRESS`.
+const ACTION_BUTTON_PRESS: i32 = 11;
+/// `AMOTION_EVENT_ACTION_BUTTON_RELEASE`.
+const ACTION_BUTTON_RELEASE: i32 = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Target {
@@ -52,6 +62,20 @@ pub struct Event {
     pub repeat: i32,
     pub flags: i32,
     pub count: i32,
+    /// Bitmask of Android pointer IDs whose tool is a stylus.
+    pub stylus_ids: u32,
+    /// Stylus button whose press or release this event represents.
+    pub action_button: i32,
+    /// Current Android stylus button-state bitmask.
+    pub button_state: i32,
+    /// Stylus polar tilt in radians, computed from the tilt axes.
+    pub tilt: f32,
+    /// Stylus direction in radians, computed from the tilt axes.
+    pub orientation: f32,
+    /// Stylus distance from the surface.
+    pub distance: f32,
+    /// Android `ToolType` of the stylus contact.
+    pub tool_type: i32,
     pub down_time: u64,
     pub event_time: u64,
     pub serial: u64,
@@ -67,11 +91,22 @@ pub struct RoutedEvent {
     pub event: Event,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct StylusState {
+    tilt: f32,
+    orientation: f32,
+    distance: f32,
+    tool_type: i32,
+    button_state: i32,
+}
+
 #[derive(Clone)]
 struct Gesture {
     down_time: u64,
     last_time: u64,
     pointers: BTreeMap<u32, Pointer>,
+    stylus_ids: u32,
+    stylus: StylusState,
 }
 
 #[derive(Clone, Copy)]
@@ -145,6 +180,7 @@ impl Engine {
                 }
                 self.touch(sample, target, x, y, pressure)?
             }
+            Payload::Stylus(payload) => self.stylus(sample, target, payload)?,
             Payload::Scroll {
                 x,
                 y,
@@ -154,6 +190,37 @@ impl Engine {
             Payload::Key { repeat, serial } => self.key(sample, repeat, serial)?,
         };
         Ok(Some(RoutedEvent { target, event }))
+    }
+
+    /// A stylus MOVE changes only one existing pointer, the stylus axes and
+    /// the gesture timestamp. Keep these for rejection recovery instead of
+    /// cloning all tasks and keys.
+    pub(crate) fn stylus_move_checkpoint(
+        &self,
+        sample: Sample,
+    ) -> Option<(Pointer, StylusState, u64)> {
+        if sample.action != StylusAction::Motion as u8
+            || !matches!(sample.payload, Payload::Stylus(_))
+        {
+            return None;
+        }
+        let gesture = self.gestures.get(&sample.task)?;
+        let previous = *gesture.pointers.get(&sample.code)?;
+        Some((previous, gesture.stylus, gesture.last_time))
+    }
+
+    pub(crate) fn restore_move(
+        &mut self,
+        sample: Sample,
+        (pointer, stylus, time): (Pointer, StylusState, u64),
+    ) {
+        let gesture = self
+            .gestures
+            .get_mut(&sample.task)
+            .expect("MOVE retained its gesture");
+        gesture.pointers.insert(sample.code, pointer);
+        gesture.stylus = stylus;
+        gesture.last_time = time;
     }
 
     fn suppress_touch(&mut self, sample: Sample) -> bool {
@@ -216,6 +283,8 @@ impl Engine {
                 down_time: sample.timestamp,
                 last_time: sample.timestamp,
                 pointers: BTreeMap::new(),
+                stylus_ids: 0,
+                stylus: StylusState::default(),
             });
         }
         let gesture = self
@@ -224,6 +293,16 @@ impl Engine {
             .ok_or("touch has no down")?;
         if sample.action != 0 && !gesture.pointers.contains_key(&sample.code) {
             return Err("touch pointer has no down");
+        }
+        if sample.action == 3 {
+            // Cancellation is route-wide and may arrive as a generic touch record.
+            let event = Self::motion(target, gesture, 3, sample.timestamp);
+            self.gestures.remove(&sample.task);
+            return Ok(event);
+        }
+        let bit = 1_u32 << sample.code;
+        if gesture.stylus_ids & bit != 0 {
+            return Err("touch event for a stylus pointer");
         }
         gesture.pointers.insert(
             sample.code,
@@ -246,17 +325,155 @@ impl Engine {
             (1, _) => 2,
             (2, 1) => 1,
             (2, _) => 6 | (i32::try_from(index).unwrap() << 8),
-            (3, _) => 3,
             _ => return Err("touch action"),
         };
         let event = Self::motion(target, gesture, action, sample.timestamp);
         if sample.action == 2 {
             gesture.pointers.remove(&sample.code);
         }
-        if sample.action == 3 || gesture.pointers.is_empty() {
+        if gesture.pointers.is_empty() {
             self.gestures.remove(&sample.task);
         }
         Ok(event)
+    }
+
+    fn stylus(
+        &mut self,
+        sample: Sample,
+        target: Target,
+        payload: StylusPayload,
+    ) -> Result<Event, &'static str> {
+        if sample.code > droidloom_input_protocol::MAX_POINTER_ID || sample.action > 8 {
+            return Err("invalid stylus sample");
+        }
+        let (tilt, orientation) = Self::stylus_angles(&payload);
+        let stylus = StylusState {
+            tilt,
+            orientation,
+            distance: payload.distance,
+            tool_type: i32::from(payload.tool),
+            button_state: i32::from(payload.buttons),
+        };
+        let bit = 1_u32 << sample.code;
+        if sample.action <= StylusAction::Cancel as u8 {
+            let action = sample.action;
+            if action == StylusAction::Down as u8 {
+                if self
+                    .gestures
+                    .get(&sample.task)
+                    .is_some_and(|g| g.pointers.contains_key(&sample.code))
+                {
+                    return Err("duplicate stylus down");
+                }
+                self.gestures.entry(sample.task).or_insert_with(|| Gesture {
+                    down_time: sample.timestamp,
+                    last_time: sample.timestamp,
+                    pointers: BTreeMap::new(),
+                    stylus_ids: 0,
+                    stylus: StylusState::default(),
+                });
+            }
+            let gesture = self
+                .gestures
+                .get_mut(&sample.task)
+                .ok_or("stylus has no down")?;
+            if action == StylusAction::Cancel as u8 {
+                let event = Self::motion(target, gesture, 3, sample.timestamp);
+                self.gestures.remove(&sample.task);
+                return Ok(event);
+            }
+            if action != StylusAction::Down as u8 && !gesture.pointers.contains_key(&sample.code) {
+                return Err("stylus pointer has no down");
+            }
+            if action != StylusAction::Down as u8 && gesture.stylus_ids & bit == 0 {
+                return Err("stylus move for a finger pointer");
+            }
+            if action == StylusAction::Down as u8 {
+                gesture.stylus_ids |= bit;
+            }
+            gesture.stylus = stylus;
+            gesture.pointers.insert(
+                sample.code,
+                Pointer {
+                    id: i32::try_from(sample.code).map_err(|_| "pointer id")?,
+                    x: payload.x,
+                    y: payload.y,
+                    pressure: payload.pressure,
+                },
+            );
+            let index = gesture
+                .pointers
+                .keys()
+                .position(|id| *id == sample.code)
+                .ok_or("pointer missing")?;
+            let count = gesture.pointers.len();
+            let event_action = match (action, count) {
+                (0, 1) => 0,
+                (0, _) => 5 | (i32::try_from(index).unwrap() << 8),
+                (1, _) => 2,
+                (2, 1) => 1,
+                (2, _) => 6 | (i32::try_from(index).unwrap() << 8),
+                _ => return Err("stylus action"),
+            };
+            let event = Self::motion(target, gesture, event_action, sample.timestamp);
+            if action == StylusAction::Up as u8 {
+                gesture.pointers.remove(&sample.code);
+                gesture.stylus_ids &= !bit;
+            }
+            if gesture.pointers.is_empty() {
+                self.gestures.remove(&sample.task);
+            }
+            return Ok(event);
+        }
+        let action = match sample.action {
+            value if value == StylusAction::HoverEnter as u8 => ACTION_HOVER_ENTER,
+            value if value == StylusAction::HoverMove as u8 => ACTION_HOVER_MOVE,
+            value if value == StylusAction::HoverExit as u8 => ACTION_HOVER_EXIT,
+            value if value == StylusAction::ButtonPress as u8 => ACTION_BUTTON_PRESS,
+            value if value == StylusAction::ButtonRelease as u8 => ACTION_BUTTON_RELEASE,
+            _ => return Err("stylus action"),
+        };
+        let action_button = if action == ACTION_BUTTON_PRESS || action == ACTION_BUTTON_RELEASE {
+            i32::from(payload.action_button)
+        } else {
+            0
+        };
+        let down_time = self
+            .gestures
+            .get(&sample.task)
+            .map_or(0, |gesture| gesture.down_time);
+        let mut event = Event {
+            kind: KIND_TOUCH,
+            display: target.display,
+            action,
+            action_button,
+            button_state: stylus.button_state,
+            count: 1,
+            stylus_ids: bit,
+            tilt,
+            orientation,
+            distance: stylus.distance,
+            tool_type: stylus.tool_type,
+            down_time,
+            event_time: sample.timestamp,
+            ..Event::default()
+        };
+        event.pointers[0] = Pointer {
+            id: i32::try_from(sample.code).map_err(|_| "pointer id")?,
+            x: payload.x + target.left as f32,
+            y: payload.y + target.top as f32,
+            pressure: payload.pressure,
+        };
+        Ok(event)
+    }
+
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    fn stylus_angles(payload: &StylusPayload) -> (f32, f32) {
+        let tilt_x = f64::from(payload.tilt_x).to_radians();
+        let tilt_y = f64::from(payload.tilt_y).to_radians();
+        let orientation = (-tilt_x.sin()).atan2(tilt_y.sin()) as f32;
+        let tilt = (tilt_x.cos() * tilt_y.cos()).clamp(-1.0, 1.0).acos() as f32;
+        (tilt, orientation)
     }
 
     /// A mouse scroll is one event with no contact: nothing to hold or cancel.
@@ -298,6 +515,12 @@ impl Engine {
             action,
             flags: if action == 3 { FLAG_CANCELED } else { 0 },
             count: i32::try_from(gesture.pointers.len()).unwrap(),
+            stylus_ids: gesture.stylus_ids,
+            tool_type: gesture.stylus.tool_type,
+            button_state: gesture.stylus.button_state,
+            tilt: gesture.stylus.tilt,
+            orientation: gesture.stylus.orientation,
+            distance: gesture.stylus.distance,
             down_time: gesture.down_time,
             event_time: gesture.last_time,
             ..Event::default()
