@@ -127,6 +127,11 @@ impl TitleBar {
             config.hide_titlebar = hide;
             config.hide_border = hide;
             self.frame.set_config(config);
+            // Relayout alone leaves the border's old pixels on its surface.
+            // Drop the decorations outright when hiding, and recreate them
+            // when the window becomes a normal window again.
+            self.frame.set_hidden(hide);
+            self.shown = None;
         }
     }
 
@@ -144,8 +149,10 @@ impl TitleBar {
                 return;
             };
             self.shown = Some((size, scale_120));
-            self.frame.set_scaling_factor(f64::from(scale_120) / 120.0);
-            self.frame.resize(width, height);
+            if !self.hide_bar {
+                self.frame.set_scaling_factor(f64::from(scale_120) / 120.0);
+                self.frame.resize(width, height);
+            }
         }
         let (x, y) = self.frame.location();
         let (width, height) = self.frame.add_borders(size.width, size.height);
