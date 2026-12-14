@@ -84,28 +84,32 @@ impl TitleBars {
         Some(TitleBar {
             frame,
             shown: None,
-            portrait: false,
             hide_bar: false,
         })
     }
 }
 
+/// How close to the output's height a window must be to count as full height.
+const FULL_HEIGHT_MARGIN: u32 = 40;
+
 pub struct TitleBar {
     frame: AdwaitaFrame<App>,
     /// The content size and scale the frame was laid out for.
     shown: Option<(LogicalSize, u32)>,
-    /// The compositor gave the window a taller than wide content size.
-    portrait: bool,
     /// The title bar is currently hidden.
     hide_bar: bool,
 }
 
 impl TitleBar {
     /// What is left for Android of a size the compositor gave the window.
-    pub fn content(&mut self, configure: &WindowConfigure) -> (Option<u32>, Option<u32>) {
+    pub fn content(
+        &mut self,
+        configure: &WindowConfigure,
+        canvas_height: u32,
+    ) -> (Option<u32>, Option<u32>) {
         self.frame.update_wm_capabilities(configure.capabilities);
         self.frame.update_state(configure.state);
-        self.sync_visibility(configure);
+        self.sync_visibility(configure, canvas_height);
         let (width, height) = configure.new_size;
         let height = height.map(|height| self.frame.subtract_borders(NonZeroU32::MIN, height).1);
         (
@@ -114,13 +118,17 @@ impl TitleBar {
         )
     }
 
-    /// A maximized window, and a phone-sized portrait window, belong to
-    /// Android alone: no title bar and no border above or around them.
-    fn sync_visibility(&mut self, configure: &WindowConfigure) {
-        if let (Some(width), Some(height)) = configure.new_size {
-            self.portrait = height > width;
-        }
-        let hide = configure.state.contains(WindowState::MAXIMIZED) || self.portrait;
+    /// A maximized window, and one that spans the work area's full height,
+    /// belong to Android alone: no title bar and no border around them.
+    fn sync_visibility(&mut self, configure: &WindowConfigure, canvas_height: u32) {
+        let full_height = canvas_height > 0
+            && configure
+                .new_size
+                .1
+                .is_some_and(|height| {
+                    height.get() >= canvas_height.saturating_sub(FULL_HEIGHT_MARGIN)
+                });
+        let hide = configure.state.contains(WindowState::MAXIMIZED) || full_height;
         if hide != self.hide_bar {
             self.hide_bar = hide;
             let mut config = FrameConfig::auto();
