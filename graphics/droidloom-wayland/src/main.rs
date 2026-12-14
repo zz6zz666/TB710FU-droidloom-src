@@ -29,6 +29,7 @@ mod presentation_audit;
 mod readiness;
 mod resize;
 mod scroll;
+mod stylus;
 mod text_input;
 mod title_bar;
 mod titles;
@@ -432,6 +433,22 @@ impl Contact {
     }
 }
 
+// A tablet stroke never pastes. Bypass an in-progress clipboard transfer
+// unless older input is already deferred; then preserve mixed-contact ordering.
+fn waits_for_clipboard(event: &InputEvent, has_deferred_input: bool) -> bool {
+    match event {
+        InputEvent::Touch {
+            action: TouchAction::Cancel,
+            ..
+        } => false,
+        InputEvent::Touch {
+            pointer_id: stylus::PEN_CONTACT_ID,
+            ..
+        } => has_deferred_input,
+        _ => true,
+    }
+}
+
 // A cancelled/replaced shared stream also invalidates contacts waiting behind
 // clipboard synchronization. Preserve keyboard events, which are independent.
 fn clear_contact_state(
@@ -508,6 +525,7 @@ struct App {
     focused: Option<TaskObjectId>,
     pointer_contact: Option<Contact>,
     touch_contacts: BTreeMap<i32, Contact>,
+    stylus: stylus::Stylus,
     // Touch and mouse share Android's injected pointer device; keys are separate.
     motion_times: input_time::Stream,
     key_times: input_time::Stream,
@@ -2536,11 +2554,11 @@ impl App {
             self.remove_task(object);
         }
         self.focused = None;
-        self.pointer_contact = None;
-        self.touch_contacts.clear();
+        self.clear_contacts();
     }
 
     fn clear_contacts(&mut self) {
+        self.stylus.active = None;
         clear_contact_state(
             &mut self.pointer_contact,
             &mut self.touch_contacts,
@@ -2571,6 +2589,11 @@ impl App {
                     .touch_contacts
                     .values()
                     .any(|contact| contact.object == object)
+                && !self
+                    .stylus
+                    .active
+                    .as_ref()
+                    .is_some_and(|(_, contact)| contact.object == object)
                 && !self.clipboard_inputs.iter().any(|(owner, event, _)| {
                     *owner == object && matches!(event, InputEvent::Touch { .. })
                 })
@@ -2597,6 +2620,7 @@ impl App {
         } else if self.endpoint.is_some() {
             let mut contacts: Vec<_> = self.touch_contacts.values().copied().collect();
             contacts.extend(self.pointer_contact);
+            contacts.extend(self.stylus.active.as_ref().map(|(_, contact)| *contact));
             // Legacy policy groups by task. Every route needs retirement.
             contacts.sort_by_key(|contact| contact.object);
             contacts.dedup_by_key(|contact| contact.object);
@@ -2680,13 +2704,8 @@ impl App {
         event: InputEvent,
         timestamp: u64,
     ) -> Result<bool, PresenterError> {
-        if !matches!(
-            event,
-            InputEvent::Touch {
-                action: TouchAction::Cancel,
-                ..
-            }
-        ) && self.clipboard.blocked()
+        if self.clipboard.blocked()
+            && waits_for_clipboard(&event, !self.clipboard_inputs.is_empty())
             && self.clipboard_inputs.len() < 512
         {
             self.clipboard_inputs.push_back((object, event, timestamp));
@@ -3632,7 +3651,9 @@ impl SeatHandler for App {
         &mut self.seat_state
     }
 
-    fn new_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _seat: wl_seat::WlSeat) {}
+    fn new_seat(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        self.stylus.add_seat(seat, qh);
+    }
 
     fn new_capability(
         &mut self,
@@ -3732,6 +3753,9 @@ impl SeatHandler for App {
     }
 
     fn remove_seat(&mut self, conn: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        if self.stylus.remove_seat(&seat) && self.stylus.active.is_some() {
+            self.retire_contacts(None);
+        }
         for capability in [Capability::Keyboard, Capability::Pointer, Capability::Touch] {
             self.remove_capability(conn, qh, seat.clone(), capability);
         }
@@ -4367,6 +4391,7 @@ fn run() -> Result<(), PresenterError> {
         focused: None,
         pointer_contact: None,
         touch_contacts: BTreeMap::new(),
+        stylus: stylus::Stylus::new(globals.bind(&qh, 1..=1, ()).ok()),
         motion_times: input_time::Stream::default(),
         key_times: input_time::Stream::default(),
         input_timestamps: input_time::Timestamps::new(globals.bind(&qh, 1..=1, ()).ok()),
@@ -4376,6 +4401,10 @@ fn run() -> Result<(), PresenterError> {
         socket_path,
         fatal: None,
     };
+    let seats: Vec<_> = app.seat_state.seats().collect();
+    for seat in seats {
+        app.stylus.add_seat(seat, &qh);
+    }
     app.text_input.bind_panel_feedback(&globals, &qh);
     app.dmabuf_state.get_default_feedback(&qh)?;
     while app.feedback.is_none() || app.host_canvas_size().is_none() {
