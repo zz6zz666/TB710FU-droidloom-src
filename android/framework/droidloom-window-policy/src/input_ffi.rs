@@ -1,7 +1,7 @@
 //! Owned FDs and Binder-token handles at the native `InputFlinger` boundary.
 use crate::input::{Engine, Event, RoutedEvent, Target};
 use droidloom_denial_ipc::{IpcError, SeqPacket, SeqPacketListener};
-use droidloom_input_protocol::{decode, Record, RECORD_BYTES};
+use droidloom_input_protocol::{decode, Record, STYLUS_RECORD_BYTES};
 use std::{
     collections::{BTreeMap, BTreeSet},
     os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd},
@@ -535,7 +535,7 @@ fn receive(listener: &SeqPacketListener, wake: &SeqPacket) -> Result<(), String>
             // another recovery attempt; never admit a fresh DOWN over it.
             continue;
         }
-        let mut bytes = [0; RECORD_BYTES];
+        let mut bytes = [0; STYLUS_RECORD_BYTES];
         while ready(client.as_fd(), wake)? {
             let Ok(mut record) = client.receive_record_into(&mut bytes) else {
                 break;
