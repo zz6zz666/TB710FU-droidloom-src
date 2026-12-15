@@ -1,9 +1,10 @@
 //! Direct, nonblocking input writer. Composer only delegates the socket once.
 use droidloom_denial_ipc::{IpcError, SeqPacket};
-use droidloom_denial_protocol::{InputEvent, TouchAction};
+use droidloom_denial_protocol::{InputEvent, StylusAction, TouchAction};
 use droidloom_input_protocol::{
-    MAX_POINTER_ID, PROTOCOL_MAJOR, RECORD_BYTES, encode_controller, encode_controller_focus,
-    encode_display_power, encode_key, encode_scroll, encode_touch, scale_fixed,
+    MAX_POINTER_ID, PROTOCOL_MAJOR, RECORD_BYTES, STYLUS_MARKER, STYLUS_RECORD_BYTES,
+    encode_controller, encode_controller_focus, encode_display_power, encode_key, encode_scroll,
+    encode_stylus, encode_touch, scale_fixed,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -19,11 +20,38 @@ pub(super) struct Route {
     pub incarnation: u64,
 }
 
+struct Packet {
+    bytes: [u8; STYLUS_RECORD_BYTES],
+    len: usize,
+}
+
+impl Packet {
+    fn touch(record: [u8; RECORD_BYTES]) -> Self {
+        let mut bytes = [0_u8; STYLUS_RECORD_BYTES];
+        bytes[..RECORD_BYTES].copy_from_slice(&record);
+        Self {
+            bytes,
+            len: RECORD_BYTES,
+        }
+    }
+
+    fn stylus(record: [u8; STYLUS_RECORD_BYTES]) -> Self {
+        Self {
+            bytes: record,
+            len: STYLUS_RECORD_BYTES,
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
 #[derive(Default)]
 pub(super) struct DirectInput {
     socket: Option<SeqPacket>,
     /// Records, an arriving controller's with a duplicate of its descriptor.
-    queue: VecDeque<([u8; RECORD_BYTES], Option<OwnedFd>)>,
+    queue: VecDeque<(Packet, Option<OwnedFd>)>,
     pointers: BTreeMap<(u32, u32), (u32, Route)>,
     generation: u64,
     requested: bool,
@@ -32,9 +60,24 @@ pub(super) struct DirectInput {
     controllers: BTreeMap<u32, OwnedFd>,
     /// The task controllers go to, as task and incarnation.
     controller_focus: Option<(u64, u64)>,
+    /// The installed Android input library accepts stylus contact records.
+    native_stylus: bool,
 }
 
 impl DirectInput {
+    pub fn installed() -> Self {
+        let native_stylus =
+            std::fs::read("/usr/lib/droidloom/current/lib64/libinputflinger.so").is_ok_and(|image| {
+                image
+                    .windows(STYLUS_MARKER.len())
+                    .any(|window| window == STYLUS_MARKER)
+            });
+        Self {
+            native_stylus,
+            ..Self::default()
+        }
+    }
+
     pub fn next_request(&mut self) -> Option<u64> {
         if self.socket.is_some() || self.requested {
             return None;
@@ -112,7 +155,7 @@ impl DirectInput {
         };
         let duplicate = fd.try_clone().map_err(|e| e.to_string())?;
         let record = encode_controller(id, true).map_err(|e| e.to_string())?;
-        self.enqueue_with(record, Some(duplicate))
+        self.enqueue_with(Packet::touch(record), Some(duplicate))
     }
 
     pub fn disconnect(&mut self) {
@@ -183,7 +226,7 @@ impl DirectInput {
 
     pub fn send(
         &mut self,
-        mut route: Route,
+        route: Route,
         scale: (u32, u32),
         serial: u64,
         timestamp: u64,
@@ -192,7 +235,7 @@ impl DirectInput {
         if self.socket.is_none() {
             return Err("native input is reconnecting".into());
         }
-        let record = match event {
+        let packet = match event {
             InputEvent::Touch {
                 action,
                 pointer_id,
@@ -201,69 +244,163 @@ impl DirectInput {
                 pressure,
             } => {
                 if action == TouchAction::Cancel {
-                    return self.cancel_display(route.display, timestamp);
+                    self.cancel_display(route.display, timestamp)?;
+                    return Ok(());
                 }
-                // Validate before changing ownership; invalid input must not leave
-                // a local pointer that was never delivered to the receiver.
+                let Some((route, android_id, x, y)) =
+                    self.map_touch(route, scale, action, pointer_id, x_fixed, y_fixed)?
+                else {
+                    return Ok(());
+                };
+                Packet::touch(
+                    self.encode_or_fail(
+                        encode_touch(
+                            route.display,
+                            route.task,
+                            timestamp,
+                            action as u8,
+                            android_id,
+                            x,
+                            y,
+                            pressure,
+                            route.incarnation,
+                        ),
+                        "invalid native input",
+                    )?,
+                )
+            }
+            InputEvent::Stylus {
+                action,
+                pointer_id,
+                x_fixed,
+                y_fixed,
+                pressure,
+                distance,
+                tilt_x,
+                tilt_y,
+                rotation,
+                tool,
+                buttons,
+                action_button,
+            } => {
+                if !self.native_stylus {
+                    return match action {
+                        StylusAction::Down
+                        | StylusAction::Motion
+                        | StylusAction::Up
+                        | StylusAction::Cancel => {
+                            let touch_action = match action {
+                                StylusAction::Down => TouchAction::Down,
+                                StylusAction::Motion => TouchAction::Motion,
+                                StylusAction::Up => TouchAction::Up,
+                                StylusAction::Cancel => TouchAction::Cancel,
+                                _ => unreachable!(),
+                            };
+                            self.send(
+                                route,
+                                scale,
+                                serial,
+                                timestamp,
+                                InputEvent::Touch {
+                                    action: touch_action,
+                                    pointer_id,
+                                    x_fixed,
+                                    y_fixed,
+                                    pressure,
+                                },
+                            )
+                        }
+                        _ => Ok(()),
+                    };
+                }
+                if action == StylusAction::Cancel {
+                    self.cancel_display(route.display, timestamp)?;
+                    return Ok(());
+                }
                 let (x, y) = match (
                     scale_fixed(x_fixed, scale.0, scale.1),
                     scale_fixed(y_fixed, scale.0, scale.1),
                 ) {
                     (Ok(x), Ok(y)) => (x, y),
-                    _ => return self.fail("invalid touch scale or coordinates"),
+                    _ => return self.fail("invalid stylus scale or coordinates"),
                 };
                 let key = (route.display, pointer_id);
-                let android_id = match action {
-                    TouchAction::Down => {
+                let (route, android_id) = match action {
+                    StylusAction::Down => {
                         if self.pointers.contains_key(&key) {
-                            return self.fail("duplicate touch down");
+                            return self.fail("duplicate stylus down");
                         }
                         let Some(id) = (0..=MAX_POINTER_ID).find(|candidate| {
                             !self.pointers.iter().any(|((display, _), (id, _))| {
                                 *display == route.display && id == candidate
                             })
                         }) else {
-                            return self.fail("touch identities exhausted");
+                            return self.fail("stylus identities exhausted");
                         };
                         self.pointers.insert(key, (id, route));
-                        id
+                        (route, id)
                     }
-                    TouchAction::Motion | TouchAction::Up | TouchAction::Cancel => {
+                    StylusAction::Motion | StylusAction::Up => {
                         let Some((id, original)) = self.pointers.get(&key).copied() else {
                             return Ok(());
                         };
-                        route = original;
-                        if action == TouchAction::Up {
+                        if action == StylusAction::Up {
                             self.pointers.remove(&key);
                         }
-                        id
+                        (original, id)
                     }
+                    StylusAction::HoverEnter
+                    | StylusAction::HoverMove
+                    | StylusAction::HoverExit
+                    | StylusAction::ButtonPress
+                    | StylusAction::ButtonRelease => {
+                        let mapped = self.pointers.get(&key).copied();
+                        mapped.map_or((route, 0), |(id, original)| (original, id))
+                    }
+                    StylusAction::Cancel => unreachable!(),
                 };
-                encode_touch(
-                    route.display,
-                    route.task,
-                    timestamp,
-                    action as u8,
-                    android_id,
-                    x,
-                    y,
-                    pressure,
-                    route.incarnation,
+                Packet::stylus(
+                    self.encode_or_fail(
+                        encode_stylus(
+                            route.display,
+                            route.task,
+                            timestamp,
+                            action as u8,
+                            android_id,
+                            x,
+                            y,
+                            pressure,
+                            distance,
+                            tilt_x,
+                            tilt_y,
+                            rotation,
+                            tool,
+                            buttons,
+                            action_button,
+                            route.incarnation,
+                        ),
+                        "invalid native stylus input",
+                    )?,
                 )
             }
             InputEvent::Key {
                 action,
                 keycode,
                 repeat,
-            } => encode_key(
-                route.display,
-                route.task,
-                timestamp,
-                action as u8,
-                keycode,
-                repeat,
-                serial,
-                route.incarnation,
+            } => Packet::touch(
+                self.encode_or_fail(
+                    encode_key(
+                        route.display,
+                        route.task,
+                        timestamp,
+                        action as u8,
+                        keycode,
+                        repeat,
+                        serial,
+                        route.incarnation,
+                    ),
+                    "invalid native input",
+                )?,
             ),
             InputEvent::Scroll {
                 x_fixed,
@@ -278,32 +415,98 @@ impl DirectInput {
                     (Ok(x), Ok(y)) => (x, y),
                     _ => return self.fail("invalid scroll scale or coordinates"),
                 };
-                encode_scroll(
-                    route.display,
-                    route.task,
-                    timestamp,
-                    x,
-                    y,
-                    vertical_fixed,
-                    horizontal_fixed,
-                    route.incarnation,
+                Packet::touch(
+                    self.encode_or_fail(
+                        encode_scroll(
+                            route.display,
+                            route.task,
+                            timestamp,
+                            x,
+                            y,
+                            vertical_fixed,
+                            horizontal_fixed,
+                            route.incarnation,
+                        ),
+                        "invalid native input",
+                    )?,
                 )
             }
             InputEvent::Navigation { .. } => {
                 return Err("navigation injection is not implemented".into());
             }
+        };
+        self.enqueue_packet(packet)
+    }
+
+    fn encode_or_fail<T>(
+        &mut self,
+        result: Result<T, droidloom_input_protocol::InputProtocolError>,
+        label: &str,
+    ) -> Result<T, String> {
+        match result {
+            Ok(value) => Ok(value),
+            Err(error) => self.fail(&format!("{label}: {error}")),
         }
-        .or_else(|error| self.fail(&format!("invalid native input: {error}")))?;
-        self.enqueue(record)
+    }
+
+    fn map_touch(
+        &mut self,
+        mut route: Route,
+        scale: (u32, u32),
+        action: TouchAction,
+        pointer_id: u32,
+        x_fixed: i32,
+        y_fixed: i32,
+    ) -> Result<Option<(Route, u32, i32, i32)>, String> {
+        let (x, y) = match (
+            scale_fixed(x_fixed, scale.0, scale.1),
+            scale_fixed(y_fixed, scale.0, scale.1),
+        ) {
+            (Ok(x), Ok(y)) => (x, y),
+            _ => return self.fail("invalid touch scale or coordinates"),
+        };
+        let key = (route.display, pointer_id);
+        let android_id = match action {
+            TouchAction::Down => {
+                if self.pointers.contains_key(&key) {
+                    return self.fail("duplicate touch down");
+                }
+                let Some(id) = (0..=MAX_POINTER_ID).find(|candidate| {
+                    !self.pointers.iter().any(|((display, _), (id, _))| {
+                        *display == route.display && id == candidate
+                    })
+                }) else {
+                    return self.fail("touch identities exhausted");
+                };
+                self.pointers.insert(key, (id, route));
+                id
+            }
+            TouchAction::Motion | TouchAction::Up => {
+                let Some((id, original)) = self.pointers.get(&key).copied() else {
+                    return Ok(None);
+                };
+                route = original;
+                if action == TouchAction::Up {
+                    self.pointers.remove(&key);
+                }
+                id
+            }
+            TouchAction::Cancel => unreachable!(),
+        };
+        Ok(Some((route, android_id, x, y)))
     }
 
     fn enqueue(&mut self, record: [u8; RECORD_BYTES]) -> Result<(), String> {
+        self.enqueue_with(Packet::touch(record), None)
+    }
+
+    fn enqueue_packet(&mut self, record: Packet) -> Result<(), String> {
         self.enqueue_with(record, None)
     }
 
     fn enqueue_with(
         &mut self,
-        record: [u8; RECORD_BYTES],
+        record: Packet,
         descriptor: Option<OwnedFd>,
     ) -> Result<(), String> {
         self.flush()?;
@@ -322,7 +525,7 @@ impl DirectInput {
                 Some(fd) => &[fd.as_fd()],
                 None => &[],
             };
-            match socket.send_record(record, descriptors) {
+            match socket.send_record(record.as_slice(), descriptors) {
                 Ok(()) => {
                     self.queue.pop_front();
                 }
@@ -609,6 +812,65 @@ mod tests {
             .unwrap();
         let up = sample(&receiver);
         assert_eq!((up.task, up.incarnation, up.code), (42, 7, 0));
+    }
+
+    #[test]
+    fn full_stylus_record_is_gated_on_guest_capability_and_falls_back_to_touch() {
+        use droidloom_denial_protocol::StylusAction;
+        use droidloom_input_protocol::{Payload, StylusPayload};
+        let event = |action| InputEvent::Stylus {
+            action,
+            pointer_id: crate::stylus::PEN_CONTACT_ID,
+            x_fixed: 2 << 16,
+            y_fixed: -(3 << 16),
+            pressure: 4096,
+            distance: 32768,
+            tilt_x: -1250,
+            tilt_y: 2375,
+            rotation: 0,
+            tool: 2,
+            buttons: 0b0110_0000,
+            action_button: 0b0010_0000,
+        };
+        let (mut writer, receiver) = connected();
+        writer.native_stylus = true;
+        writer
+            .send(route(), (1, 1), 1, 100, event(StylusAction::HoverMove))
+            .unwrap();
+        assert_eq!(
+            sample(&receiver).payload,
+            Payload::Stylus(StylusPayload {
+                x: 2.0,
+                y: -3.0,
+                pressure: 4096.0 / 65535.0,
+                distance: 32768.0 / 65535.0,
+                tilt_x: -12.5,
+                tilt_y: 23.75,
+                rotation: 0.0,
+                tool: 2,
+                buttons: 0b0110_0000,
+                action_button: 0b0010_0000,
+            })
+        );
+        let (mut fallback, receiver) = connected();
+        fallback
+            .send(route(), (1, 1), 1, 100, event(StylusAction::Down))
+            .unwrap();
+        let down = sample(&receiver);
+        assert_eq!(down.code, 0);
+        assert_eq!(
+            down.payload,
+            Payload::Touch {
+                x: 2.0,
+                y: -3.0,
+                pressure: 4096.0 / 65535.0
+            }
+        );
+        // Hover and button actions are dropped on the stock touch fallback.
+        fallback
+            .send(route(), (1, 1), 2, 101, event(StylusAction::HoverMove))
+            .unwrap();
+        assert!(receiver.receive_record().is_err());
     }
 
     #[test]

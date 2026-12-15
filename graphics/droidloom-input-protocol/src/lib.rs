@@ -55,6 +55,18 @@ pub const KIND_SCROLL: u8 = 7;
 pub const KIND_CONTROLLER: u8 = 8;
 /// Record kind for the task that receives game-controller input, or none.
 pub const KIND_CONTROLLER_FOCUS: u8 = 9;
+/// Record kind for a full tablet-tool update in a receiver advertising
+/// [`STYLUS_MARKER`].
+pub const KIND_STYLUS: u8 = 10;
+/// Exact size of one stylus record carrying hover, buttons and tilt.
+pub const STYLUS_RECORD_BYTES: usize = 64;
+/// Optional receiver feature marker embedded in a guest that understands
+/// [`KIND_STYLUS`].
+pub const STYLUS_MARKER: &[u8; 24] = b"DROIDLOOM_STYLUS_WIRE=1;";
+/// Android `ToolType` values carried in [`StylusPayload`].
+pub const STYLUS_TOOL_STYLUS: u8 = 2;
+/// Android eraser tool type carried in [`StylusPayload`].
+pub const STYLUS_TOOL_ERASER: u8 = 4;
 /// Highest pointer identity accepted by Android `MotionEvent`.
 pub const MAX_POINTER_ID: u32 = 31;
 /// Highest key identity defined by Linux's evdev input ABI.
@@ -158,7 +170,6 @@ pub fn encode_touch(
     if action > 3 {
         return Err(InputProtocolError::Action);
     }
-
     let mut record = [0_u8; RECORD_BYTES];
     record[0..4].copy_from_slice(&MAGIC);
     record[4..6].copy_from_slice(&PROTOCOL_MAJOR.to_le_bytes());
@@ -173,6 +184,99 @@ pub fn encode_touch(
     // Bytes 34..36 are reserved and remain zero.
     record[36..40].copy_from_slice(&task_id.to_le_bytes());
     record[40..48].copy_from_slice(&incarnation.to_le_bytes());
+    Ok(record)
+}
+
+/// Host-to-Android stylus action carried in byte 7 of a stylus record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum StylusAction {
+    /// Tip contact starts.
+    Down = 0,
+    /// Tip contact moves or changes axes.
+    Motion = 1,
+    /// Tip contact ends.
+    Up = 2,
+    /// Active contact is cancelled by host policy.
+    Cancel = 3,
+    /// Tool enters proximity; Android hover enter and first hover move.
+    HoverEnter = 4,
+    /// Tool moves or changes axes while hovering.
+    HoverMove = 5,
+    /// Tool leaves proximity or starts touching; Android hover exit.
+    HoverExit = 6,
+    /// A stylus button was pressed.
+    ButtonPress = 7,
+    /// A stylus button was released.
+    ButtonRelease = 8,
+}
+
+/// Encode one full stylus event.
+///
+/// # Errors
+///
+/// Rejects display, pointer, action and incarnation values Android cannot
+/// represent.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_stylus(
+    android_display: u32,
+    task_id: u64,
+    timestamp_nanos: u64,
+    action: u8,
+    pointer_id: u32,
+    x_fixed: i32,
+    y_fixed: i32,
+    pressure: u16,
+    distance: u16,
+    tilt_x: i16,
+    tilt_y: i16,
+    rotation: i16,
+    tool: u8,
+    buttons: u8,
+    action_button: u8,
+    incarnation: u64,
+) -> Result<[u8; STYLUS_RECORD_BYTES], InputProtocolError> {
+    if incarnation == 0 || incarnation > i64::MAX as u64 {
+        return Err(InputProtocolError::Incarnation);
+    }
+    if android_display > i32::MAX as u32 {
+        return Err(InputProtocolError::AndroidDisplay);
+    }
+    let task_id = u32::try_from(task_id).map_err(|_| InputProtocolError::TaskId)?;
+    if task_id == 0 || task_id > i32::MAX as u32 {
+        return Err(InputProtocolError::TaskId);
+    }
+    if pointer_id > MAX_POINTER_ID {
+        return Err(InputProtocolError::PointerId);
+    }
+    if action > 8 {
+        return Err(InputProtocolError::Action);
+    }
+    if !(1..=5).contains(&tool) {
+        return Err(InputProtocolError::Record);
+    }
+    let mut record = [0_u8; STYLUS_RECORD_BYTES];
+    record[0..4].copy_from_slice(&MAGIC);
+    record[4..6].copy_from_slice(&PROTOCOL_MAJOR.to_le_bytes());
+    record[6] = KIND_STYLUS;
+    record[7] = action;
+    record[8..12].copy_from_slice(&android_display.to_le_bytes());
+    record[12..16].copy_from_slice(&pointer_id.to_le_bytes());
+    record[16..24].copy_from_slice(&timestamp_nanos.to_le_bytes());
+    record[24..28].copy_from_slice(&x_fixed.to_le_bytes());
+    record[28..32].copy_from_slice(&y_fixed.to_le_bytes());
+    record[32..34].copy_from_slice(&pressure.to_le_bytes());
+    record[34..36].copy_from_slice(&distance.to_le_bytes());
+    record[36..38].copy_from_slice(&tilt_x.to_le_bytes());
+    record[38..40].copy_from_slice(&tilt_y.to_le_bytes());
+    record[40..42].copy_from_slice(&rotation.to_le_bytes());
+    record[42] = tool;
+    record[43] = buttons;
+    record[44] = action_button;
+    // byte 45 and bytes 46..48 are reserved zero
+    record[48..52].copy_from_slice(&task_id.to_le_bytes());
+    record[52..60].copy_from_slice(&incarnation.to_le_bytes());
+    // bytes 60..64 are reserved zero
     Ok(record)
 }
 
@@ -444,6 +548,31 @@ pub struct Sample {
     pub payload: Payload,
 }
 
+/// Complete tablet-tool state carried by one [`KIND_STYLUS`] record.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StylusPayload {
+    /// Task-local horizontal coordinate.
+    pub x: f32,
+    /// Task-local vertical coordinate.
+    pub y: f32,
+    /// Normalized pressure from zero through one.
+    pub pressure: f32,
+    /// Normalized distance from the surface from zero through one.
+    pub distance: f32,
+    /// X tilt in degrees.
+    pub tilt_x: f32,
+    /// Y tilt in degrees.
+    pub tilt_y: f32,
+    /// Z rotation in degrees.
+    pub rotation: f32,
+    /// Android `ToolType` value.
+    pub tool: u8,
+    /// Android `MotionEvent` button state bits.
+    pub buttons: u8,
+    /// Button whose press/release action changed, if any.
+    pub action_button: u8,
+}
+
 /// Kind-specific input data.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Payload {
@@ -456,6 +585,9 @@ pub enum Payload {
         /// Normalized contact pressure.
         pressure: f32,
     },
+    /// Complete tablet-tool state: contact or hover, pressure, distance, tilt,
+    /// button state and tool type.
+    Stylus(StylusPayload),
     /// Task-local physical pixel position and wheel notches, positive
     /// scrolling up and right.
     Scroll {
@@ -507,10 +639,19 @@ pub enum Record {
 // MotionEvent coordinates as f32, including the 16.16 conversion's rounding.
 #[allow(clippy::missing_panics_doc, clippy::cast_precision_loss)]
 pub fn decode(bytes: &[u8]) -> Result<Record, InputProtocolError> {
-    if bytes.len() != RECORD_BYTES
+    if bytes.len() < 8
         || bytes[..4] != MAGIC
         || bytes[4..6] != PROTOCOL_MAJOR.to_le_bytes()
     {
+        return Err(InputProtocolError::Record);
+    }
+    if bytes[6] == KIND_STYLUS {
+        if bytes.len() != STYLUS_RECORD_BYTES {
+            return Err(InputProtocolError::Record);
+        }
+        return decode_stylus(bytes);
+    }
+    if bytes.len() != RECORD_BYTES {
         return Err(InputProtocolError::Record);
     }
     if bytes[6] == KIND_DISPLAY_POWER {
@@ -613,6 +754,68 @@ pub fn decode(bytes: &[u8]) -> Result<Record, InputProtocolError> {
         action,
         code,
         payload,
+    }))
+}
+
+#[allow(clippy::missing_panics_doc, clippy::cast_precision_loss)]
+fn decode_stylus(bytes: &[u8]) -> Result<Record, InputProtocolError> {
+    if bytes[6] != KIND_STYLUS || bytes.len() != STYLUS_RECORD_BYTES {
+        return Err(InputProtocolError::Record);
+    }
+    let action = bytes[7];
+    if action > 8 {
+        return Err(InputProtocolError::Action);
+    }
+    let word = |offset| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+    let wide = |offset| u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap());
+    let display = i32::try_from(word(8)).map_err(|_| InputProtocolError::AndroidDisplay)?;
+    let pointer_id = word(12);
+    if pointer_id > MAX_POINTER_ID {
+        return Err(InputProtocolError::PointerId);
+    }
+    let timestamp = wide(16);
+    if timestamp == 0 || timestamp > i64::MAX as u64 {
+        return Err(InputProtocolError::Record);
+    }
+    let fixed =
+        |offset| i32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as f32 / 65536.0;
+    let task = i32::try_from(word(48)).map_err(|_| InputProtocolError::TaskId)?;
+    if task <= 0 {
+        return Err(InputProtocolError::TaskId);
+    }
+    let incarnation = wide(52);
+    if incarnation == 0 || incarnation > i64::MAX as u64 {
+        return Err(InputProtocolError::Incarnation);
+    }
+    let tool = bytes[42];
+    if !(1..=5).contains(&tool) {
+        return Err(InputProtocolError::Record);
+    }
+    if bytes[45] != 0 || bytes[46..48] != [0, 0] || bytes[60..64] != [0, 0, 0, 0] {
+        return Err(InputProtocolError::Record);
+    }
+    let signed = |offset: usize| i16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap());
+    Ok(Record::Input(Sample {
+        display,
+        task,
+        incarnation,
+        timestamp,
+        action,
+        code: pointer_id,
+        payload: Payload::Stylus(StylusPayload {
+            x: fixed(24),
+            y: fixed(28),
+            pressure: f32::from(u16::from_le_bytes(bytes[32..34].try_into().unwrap()))
+                / 65535.0,
+            distance: f32::from(u16::from_le_bytes(bytes[34..36].try_into().unwrap()))
+                / 65535.0,
+            tilt_x: f32::from(signed(36)) / 100.0,
+            tilt_y: f32::from(signed(38)) / 100.0,
+            rotation: f32::from(signed(40)) / 100.0,
+            tool,
+            buttons: bytes[43],
+            action_button: bytes[44],
+        }),
     }))
 }
 
@@ -729,6 +932,53 @@ mod tests {
         assert_eq!(&record[32..34], &32_768_u16.to_le_bytes());
         assert_eq!(&record[34..36], &[0, 0]);
         assert_eq!(&record[36..40], &29_u32.to_le_bytes());
+    }
+
+    #[test]
+    fn stylus_record_carries_complete_tool_state() {
+        let record = encode_stylus(
+            0,
+            42,
+            100,
+            StylusAction::HoverMove as u8,
+            31,
+            5 << 16,
+            -(3 << 16),
+            4096,
+            32768,
+            -1250,
+            2375,
+            0,
+            STYLUS_TOOL_STYLUS,
+            0b0110_0000,
+            0b0010_0000,
+            7,
+        )
+        .unwrap();
+        assert_eq!(record.len(), STYLUS_RECORD_BYTES);
+        assert_eq!(record[6], KIND_STYLUS);
+        assert_eq!(decode(&record[..RECORD_BYTES]), Err(InputProtocolError::Record));
+        let Record::Input(sample) = decode(&record).unwrap() else {
+            panic!("input expected");
+        };
+        assert_eq!(sample.code, 31);
+        assert_eq!(
+            sample.payload,
+            Payload::Stylus(StylusPayload {
+                x: 5.0,
+                y: -3.0,
+                pressure: 4096.0 / 65535.0,
+                distance: 32768.0 / 65535.0,
+                tilt_x: -12.5,
+                tilt_y: 23.75,
+                rotation: 0.0,
+                tool: STYLUS_TOOL_STYLUS,
+                buttons: 0b0110_0000,
+                action_button: 0b0010_0000,
+            })
+        );
+        assert_eq!(STYLUS_MARKER.len(), 24);
+        assert_eq!(STYLUS_MARKER, b"DROIDLOOM_STYLUS_WIRE=1;");
     }
 
     #[test]
