@@ -432,6 +432,14 @@ and `ro.build.display.id`. `ro.droidloom.device_name` is the host's pretty
 hostname from `/etc/machine-info`, else its hostname, and `system_server` writes
 it to `Settings.Global.DEVICE_NAME` at every start.
 
+`/etc/droidloom/identity.conf`, when present, replaces those host-derived
+fields for the cell: `key=value` lines may set `model`, `manufacturer` (or
+`brand`), `device`, `name` (or `product`) and `chassis`, and each
+`property.<key>=<value>` line appends a product property that loads last, such
+as `ro.product.board`, `ro.product.marketname` or
+`ro.build.characteristics`. Identity-managed keys cannot be replaced this way.
+Without this file, the device tree, DMI and hostname remain authoritative.
+
 A connection worker uses bounded requests to the standard ADB host protocol
 to retry registration with the user's server, including after server restarts.
 Host requests cannot implicitly fork a server into the lifecycle daemon's

@@ -8,6 +8,10 @@
 //!
 //! The chassis decides which Android alarms may wake the host from suspend: all
 //! of them on a phone or tablet, only alarm clocks on a computer.
+//!
+//! A host may declare another identity for the cell in
+//! `/etc/droidloom/identity.conf`; see [`apply_config`]. Without that file
+//! the host alone decides.
 
 use std::fs;
 
@@ -17,6 +21,8 @@ const DEVICE_TREE_CHASSIS: &str = "/sys/firmware/devicetree/base/chassis-type";
 const DMI_CHASSIS: &str = "/sys/class/dmi/id/chassis_type";
 const MACHINE_INFO: &str = "/etc/machine-info";
 const HOSTNAME: &str = "/proc/sys/kernel/hostname";
+const IDENTITY_CONFIG: &str = "/etc/droidloom/identity.conf";
+const PROPERTY_OVERRIDE_PREFIX: &str = "property.";
 const DEFAULT_MODEL: &str = "Droidloom";
 const DEFAULT_BRAND: &str = "Droidloom";
 const DEFAULT_DEVICE: &str = "droidloom";
@@ -59,6 +65,8 @@ pub(crate) struct Identity {
     pub name: Option<String>,
     /// As hostnamectl names it; only `handset` and `tablet` matter.
     pub chassis: Option<String>,
+    /// Product properties declared by `/etc/droidloom/identity.conf`.
+    pub extra_properties: Vec<(String, String)>,
 }
 
 impl Identity {
@@ -91,7 +99,109 @@ pub(crate) fn host() -> Identity {
         .and_then(|info| machine_info(info, "CHASSIS"))
         .or_else(|| read(DEVICE_TREE_CHASSIS).and_then(|chassis| value(&chassis)))
         .or_else(|| read(DMI_CHASSIS).and_then(|number| dmi_chassis(&number)));
-    Identity { model, maker, device, product, name, chassis }
+    let mut identity = Identity {
+        model,
+        maker,
+        device,
+        product,
+        name,
+        chassis,
+        extra_properties: Vec::new(),
+    };
+    if let Ok(config) = fs::read_to_string(IDENTITY_CONFIG) {
+        apply_config(&mut identity, &config);
+    }
+    identity
+}
+
+/// Applies `/etc/droidloom/identity.conf`, whose `key=value` lines override the
+/// host-derived identity. `model`, `manufacturer` (or `brand`), `device`,
+/// `name` (or `product`) and `chassis` replace the matching fields;
+/// `property.<key>=<value>` appends a product property that Android loads last,
+/// such as `ro.product.board` or `ro.build.characteristics`. Blank lines, `#`
+/// comments, unknown keys and values that clean to nothing are ignored.
+pub(crate) fn apply_config(identity: &mut Identity, config: &str) {
+    let mut named = false;
+    for line in config.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, raw)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if let Some(property) = key.strip_prefix(PROPERTY_OVERRIDE_PREFIX) {
+            let Some(property) = property_key(property) else {
+                continue;
+            };
+            if managed_property(property) {
+                continue;
+            }
+            let Some(value) = value(raw) else {
+                continue;
+            };
+            if let Some(existing) = identity
+                .extra_properties
+                .iter_mut()
+                .find(|(name, _)| name == property)
+            {
+                existing.1 = value;
+            } else {
+                identity.extra_properties.push((property.to_owned(), value));
+            }
+            continue;
+        }
+        let Some(value) = value(raw) else {
+            continue;
+        };
+        match key {
+            "model" => identity.model = value,
+            "manufacturer" | "brand" => identity.maker = Some(value),
+            "device" => {
+                if let Some(device) = clean_device(&value) {
+                    identity.device = device;
+                    if !named {
+                        identity.product = product_name(&identity.device);
+                    }
+                }
+            }
+            "name" | "product" => {
+                identity.product = value;
+                named = true;
+            }
+            "chassis" => identity.chassis = Some(value),
+            _ => {}
+        }
+    }
+}
+
+fn managed_property(key: &str) -> bool {
+    MODEL_PROPERTIES.contains(&key)
+        || MAKER_PROPERTIES.contains(&key)
+        || DEVICE_PROPERTIES.contains(&key)
+        || NAME_PROPERTIES.contains(&key)
+        || key == DEVICE_NAME_PROPERTY
+        || key == CHASSIS_PROPERTY
+}
+
+fn property_key(raw: &str) -> Option<&str> {
+    let key = raw.trim();
+    (!key.is_empty()
+        && key.len() <= VALUE_BYTES
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+    .then_some(key)
+}
+
+fn clean_device(raw: &str) -> Option<String> {
+    let clean: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        .collect();
+    let clean = clean.trim_matches(|c| matches!(c, '_' | '-' | '.'));
+    (!clean.is_empty() && clean.len() <= DEVICE_BYTES).then(|| clean.to_owned())
 }
 
 /// The SMBIOS chassis types that are phones and tablets. Laptops, convertibles
@@ -115,12 +225,7 @@ fn maker(model: &str, compatible: &str) -> Option<String> {
 /// The board codename from the first devicetree compatible (`vendor,board`).
 fn device_code(compatible: &str) -> Option<String> {
     let (_, board) = compatible.split('\0').next()?.split_once(',')?;
-    let clean: String = board
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-        .collect();
-    let clean = clean.trim_matches(|c| matches!(c, '_' | '-' | '.'));
-    (!clean.is_empty() && clean.len() <= DEVICE_BYTES).then(|| clean.to_owned())
+    clean_device(board)
 }
 
 fn product_name(device: &str) -> String {
@@ -161,12 +266,11 @@ pub(crate) fn product_properties(original: &str, identity: &Identity) -> String 
     for line in original.lines() {
         if line.split_once('=').is_some_and(|(key, _)| {
             let key = key.trim();
-            MODEL_PROPERTIES.contains(&key)
-                || MAKER_PROPERTIES.contains(&key)
-                || DEVICE_PROPERTIES.contains(&key)
-                || NAME_PROPERTIES.contains(&key)
-                || key == DEVICE_NAME_PROPERTY
-                || key == CHASSIS_PROPERTY
+            managed_property(key)
+                || identity
+                    .extra_properties
+                    .iter()
+                    .any(|(name, _)| name == key)
         }) {
             continue;
         }
@@ -185,6 +289,9 @@ pub(crate) fn product_properties(original: &str, identity: &Identity) -> String 
     }
     for key in NAME_PROPERTIES {
         output.push_str(&format!("{key}={}\n", identity.product));
+    }
+    for (key, value) in &identity.extra_properties {
+        output.push_str(&format!("{key}={value}\n"));
     }
     if let Some(name) = &identity.name {
         output.push_str(&format!("{DEVICE_NAME_PROPERTY}={name}\n"));
@@ -281,6 +388,7 @@ mod tests {
             product: "droidloom_aston".into(),
             name: Some("AstonDenial".into()),
             chassis: Some("handset".into()),
+            extra_properties: Vec::new(),
         };
         let input = "# image\nro.product.product.model=Cuttlefish arm64 phone\nro.product.product.brand=generic\nro.product.product.device=vsoc_arm64_only\nro.product.product.name=aosp_cf\n";
         let result = product_properties(input, &identity);
@@ -296,6 +404,7 @@ mod tests {
             product: DEFAULT_DEVICE.into(),
             name: None,
             chassis: None,
+            extra_properties: Vec::new(),
         };
         let result = product_properties(input, &unnamed);
         assert!(!result.contains(DEVICE_NAME_PROPERTY));
@@ -315,5 +424,165 @@ mod tests {
         assert_eq!(maker("OnePlus Pad 4", "qcom,kaanapali\0"), None);
         assert_eq!(maker("OnePlus Pad 4", "oneplus\0"), None);
         assert_eq!(device_code("oneplus\0"), None);
+    }
+
+    #[test]
+    fn config_overrides_identity_and_appends_product_properties() {
+        let mut identity = Identity {
+            model: "Lenovo TB710FU".into(),
+            maker: Some("Lenovo".into()),
+            device: "tb710fu".into(),
+            product: "droidloom_tb710fu".into(),
+            name: Some("zz6zz666".into()),
+            chassis: Some("tablet".into()),
+            extra_properties: Vec::new(),
+        };
+        let config = "# Xiaomi Pad 8 Pro\n\
+            model = 25091RP04C\n\
+            manufacturer = Xiaomi\n\
+            device = piano\n\
+            name = piano\n\
+            chassis = tablet\n\
+            property.ro.product.board = sun\n\
+            property.ro.product.marketname = Xiaomi Pad 8 Pro\n\
+            property.ro.build.characteristics = tablet\n\
+            property.ro.product.model = ignored\n";
+        apply_config(&mut identity, config);
+        assert_eq!(identity.model, "25091RP04C");
+        assert_eq!(identity.brand(), "Xiaomi");
+        assert_eq!(identity.device, "piano");
+        assert_eq!(identity.product, "piano");
+        assert_eq!(identity.chassis.as_deref(), Some("tablet"));
+        assert_eq!(identity.name.as_deref(), Some("zz6zz666"));
+        assert_eq!(
+            identity.extra_properties,
+            vec![
+                ("ro.product.board".to_owned(), "sun".to_owned()),
+                (
+                    "ro.product.marketname".to_owned(),
+                    "Xiaomi Pad 8 Pro".to_owned()
+                ),
+                (
+                    "ro.build.characteristics".to_owned(),
+                    "tablet".to_owned()
+                ),
+            ]
+        );
+        let input = "ro.product.model=Lenovo TB710FU\n\
+            ro.product.product.model=Lenovo TB710FU\n\
+            ro.product.manufacturer=Lenovo\n\
+            ro.product.product.manufacturer=Lenovo\n\
+            ro.product.brand=Lenovo\n\
+            ro.product.product.brand=Lenovo\n\
+            ro.product.device=tb710fu\n\
+            ro.product.product.device=tb710fu\n\
+            ro.build.product=tb710fu\n\
+            ro.product.name=droidloom_tb710fu\n\
+            ro.product.product.name=droidloom_tb710fu\n\
+            ro.product.board=pineapple\n\
+            ro.build.characteristics=default\n\
+            ro.build.id=CP2A.260605.016\n";
+        let result = product_properties(input, &identity);
+        assert_eq!(
+            result,
+            "ro.build.id=CP2A.260605.016\n\
+             ro.product.model=25091RP04C\n\
+             ro.product.product.model=25091RP04C\n\
+             ro.product.manufacturer=Xiaomi\n\
+             ro.product.product.manufacturer=Xiaomi\n\
+             ro.product.brand=Xiaomi\n\
+             ro.product.product.brand=Xiaomi\n\
+             ro.product.device=piano\n\
+             ro.product.product.device=piano\n\
+             ro.build.product=piano\n\
+             ro.product.name=piano\n\
+             ro.product.product.name=piano\n\
+             ro.product.board=sun\n\
+             ro.product.marketname=Xiaomi Pad 8 Pro\n\
+             ro.build.characteristics=tablet\n\
+             ro.droidloom.device_name=zz6zz666\n\
+             ro.droidloom.chassis=tablet\n"
+        );
+        assert_eq!(product_properties(&result, &identity), result);
+    }
+
+    #[test]
+    fn config_device_alone_follows_the_droidloom_product_name() {
+        let mut identity = Identity {
+            model: "OnePlus Pad 4".into(),
+            maker: Some("OnePlus".into()),
+            device: "iceland".into(),
+            product: "droidloom_iceland".into(),
+            name: None,
+            chassis: None,
+            extra_properties: Vec::new(),
+        };
+        let config = "brand=Aster\n\
+            \n\
+            device=nx809j\n\
+            unknown=value\n\
+            property=bad\n\
+            property.bad key=value\n\
+            property.ro.product.device=ignored\n\
+            property.ro.product.board=\n";
+        apply_config(&mut identity, config);
+        assert_eq!(identity.brand(), "Aster");
+        assert_eq!(identity.device, "nx809j");
+        assert_eq!(identity.product, "droidloom_nx809j");
+        assert!(identity.extra_properties.is_empty());
+        apply_config(
+            &mut identity,
+            "device=other\n\
+             name=custom\n\
+             property.ro.product.board=a\n\
+             property.ro.product.board=b\n",
+        );
+        assert_eq!(identity.device, "other");
+        assert_eq!(identity.product, "custom");
+        assert_eq!(
+            identity.extra_properties,
+            vec![("ro.product.board".to_owned(), "b".to_owned())]
+        );
+    }
+
+    #[test]
+    fn tracked_xiaomi_pad_8_pro_config_matches_the_recorded_identity() {
+        let mut identity = Identity {
+            model: "Lenovo TB710FU".into(),
+            maker: None,
+            device: "tb710fu".into(),
+            product: "droidloom_tb710fu".into(),
+            name: Some("zz6zz666".into()),
+            chassis: Some("tablet".into()),
+            extra_properties: Vec::new(),
+        };
+        apply_config(
+            &mut identity,
+            include_str!("../../../tb710fu/identity/xiaomi-pad-8-pro.conf"),
+        );
+        assert_eq!(identity.model, "25091RP04C");
+        assert_eq!(identity.brand(), "Xiaomi");
+        assert_eq!(identity.device, "piano");
+        assert_eq!(identity.product, "piano");
+        let properties = product_properties("", &identity);
+        for line in [
+            "ro.product.model=25091RP04C",
+            "ro.product.product.model=25091RP04C",
+            "ro.product.manufacturer=Xiaomi",
+            "ro.product.product.manufacturer=Xiaomi",
+            "ro.product.brand=Xiaomi",
+            "ro.product.product.brand=Xiaomi",
+            "ro.product.device=piano",
+            "ro.product.product.device=piano",
+            "ro.build.product=piano",
+            "ro.product.name=piano",
+            "ro.product.product.name=piano",
+            "ro.product.board=sun",
+            "ro.product.marketname=Xiaomi Pad 8 Pro",
+            "ro.build.characteristics=tablet",
+            "ro.droidloom.chassis=tablet",
+        ] {
+            assert!(properties.contains(&format!("{line}\n")), "{line}");
+        }
     }
 }
