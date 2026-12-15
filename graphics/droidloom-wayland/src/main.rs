@@ -29,6 +29,7 @@ mod presentation_audit;
 mod readiness;
 mod resize;
 mod scroll;
+mod stylus;
 mod text_input;
 mod title_bar;
 mod titles;
@@ -54,7 +55,8 @@ use droidloom_denial_endpoint::{
 use droidloom_denial_ipc::IpcError;
 use droidloom_denial_protocol::{
     AcceptedWireFrame, BufferId, BufferMetadata, FormatModifier, FrameId, InputEvent, KeyAction,
-    PlaneMetadata, TaskObjectId, TouchAction, Transform, Visibility, presentation_flag,
+    PlaneMetadata, StylusAction, TaskObjectId, TouchAction, Transform, Visibility,
+    presentation_flag,
 };
 use droidloom_syncobj::{SyncobjDevice, WaylandTimeline};
 use droidloom_window_policy::{LogicalSize, SessionMode, WindowPolicyPaths, WindowPolicyStore};
@@ -432,6 +434,20 @@ impl Contact {
     }
 }
 
+// A tablet stroke never pastes. Bypass an in-progress clipboard transfer
+// unless older input is already deferred; then preserve mixed-contact ordering.
+fn waits_for_clipboard(event: &InputEvent, has_deferred_input: bool) -> bool {
+    match event {
+        InputEvent::Touch {
+            action: TouchAction::Cancel,
+            ..
+        } => false,
+        InputEvent::Stylus { .. } => has_deferred_input,
+        InputEvent::Touch { .. } => true,
+        _ => true,
+    }
+}
+
 // A cancelled/replaced shared stream also invalidates contacts waiting behind
 // clipboard synchronization. Preserve keyboard events, which are independent.
 fn clear_contact_state(
@@ -441,7 +457,12 @@ fn clear_contact_state(
 ) {
     *pointer = None;
     touches.clear();
-    deferred.retain(|(_, event, _)| !matches!(event, InputEvent::Touch { .. }));
+    deferred.retain(|(_, event, _)| {
+        !matches!(
+            event,
+            InputEvent::Touch { .. } | InputEvent::Stylus { .. }
+        )
+    });
 }
 
 struct App {
@@ -508,6 +529,7 @@ struct App {
     focused: Option<TaskObjectId>,
     pointer_contact: Option<Contact>,
     touch_contacts: BTreeMap<i32, Contact>,
+    stylus: stylus::Stylus,
     // Touch and mouse share Android's injected pointer device; keys are separate.
     motion_times: input_time::Stream,
     key_times: input_time::Stream,
@@ -2536,11 +2558,12 @@ impl App {
             self.remove_task(object);
         }
         self.focused = None;
-        self.pointer_contact = None;
-        self.touch_contacts.clear();
+        self.clear_contacts();
     }
 
     fn clear_contacts(&mut self) {
+        self.stylus.active = None;
+        self.stylus.hover = None;
         clear_contact_state(
             &mut self.pointer_contact,
             &mut self.touch_contacts,
@@ -2571,6 +2594,11 @@ impl App {
                     .touch_contacts
                     .values()
                     .any(|contact| contact.object == object)
+                && !self
+                    .stylus
+                    .active
+                    .as_ref()
+                    .is_some_and(|(_, contact)| contact.object == object)
                 && !self.clipboard_inputs.iter().any(|(owner, event, _)| {
                     *owner == object && matches!(event, InputEvent::Touch { .. })
                 })
@@ -2597,6 +2625,7 @@ impl App {
         } else if self.endpoint.is_some() {
             let mut contacts: Vec<_> = self.touch_contacts.values().copied().collect();
             contacts.extend(self.pointer_contact);
+            contacts.extend(self.stylus.active.as_ref().map(|(_, contact)| *contact));
             // Legacy policy groups by task. Every route needs retirement.
             contacts.sort_by_key(|contact| contact.object);
             contacts.dedup_by_key(|contact| contact.object);
@@ -2680,13 +2709,8 @@ impl App {
         event: InputEvent,
         timestamp: u64,
     ) -> Result<bool, PresenterError> {
-        if !matches!(
-            event,
-            InputEvent::Touch {
-                action: TouchAction::Cancel,
-                ..
-            }
-        ) && self.clipboard.blocked()
+        if self.clipboard.blocked()
+            && waits_for_clipboard(&event, !self.clipboard_inputs.is_empty())
             && self.clipboard_inputs.len() < 512
         {
             self.clipboard_inputs.push_back((object, event, timestamp));
@@ -2745,10 +2769,40 @@ impl App {
             }
             return Ok(true);
         }
-        self.endpoint
+        let endpoint = self
+            .endpoint
             .as_ref()
-            .ok_or(PresenterError::Configuration("endpoint is absent"))?
-            .send_input(object, self.next_input_serial, timestamp, event)?;
+            .ok_or(PresenterError::Configuration("endpoint is absent"))?;
+        let event = match event {
+            InputEvent::Stylus {
+                action,
+                pointer_id,
+                x_fixed,
+                y_fixed,
+                pressure,
+                ..
+            } => match action {
+                StylusAction::Down | StylusAction::Motion | StylusAction::Up | StylusAction::Cancel => {
+                    let action = match action {
+                        StylusAction::Down => TouchAction::Down,
+                        StylusAction::Motion => TouchAction::Motion,
+                        StylusAction::Up => TouchAction::Up,
+                        StylusAction::Cancel => TouchAction::Cancel,
+                        _ => unreachable!(),
+                    };
+                    InputEvent::Touch {
+                        action,
+                        pointer_id,
+                        x_fixed,
+                        y_fixed,
+                        pressure,
+                    }
+                }
+                _ => return Ok(false),
+            },
+            other => other,
+        };
+        endpoint.send_input(object, self.next_input_serial, timestamp, event)?;
         Ok(true)
     }
 
@@ -3631,7 +3685,9 @@ impl SeatHandler for App {
         &mut self.seat_state
     }
 
-    fn new_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _seat: wl_seat::WlSeat) {}
+    fn new_seat(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        self.stylus.add_seat(seat, qh);
+    }
 
     fn new_capability(
         &mut self,
@@ -3731,6 +3787,9 @@ impl SeatHandler for App {
     }
 
     fn remove_seat(&mut self, conn: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        if self.stylus.remove_seat(&seat) && self.stylus.active.is_some() {
+            self.retire_contacts(None);
+        }
         for capability in [Capability::Keyboard, Capability::Pointer, Capability::Touch] {
             self.remove_capability(conn, qh, seat.clone(), capability);
         }
@@ -4366,15 +4425,20 @@ fn run() -> Result<(), PresenterError> {
         focused: None,
         pointer_contact: None,
         touch_contacts: BTreeMap::new(),
+        stylus: stylus::Stylus::new(globals.bind(&qh, 1..=1, ()).ok()),
         motion_times: input_time::Stream::default(),
         key_times: input_time::Stream::default(),
         input_timestamps: input_time::Timestamps::new(globals.bind(&qh, 1..=1, ()).ok()),
         next_buffer_id: 0,
         next_input_serial: 0,
-        direct_input: input::DirectInput::default(),
+        direct_input: input::DirectInput::installed(),
         socket_path,
         fatal: None,
     };
+    let seats: Vec<_> = app.seat_state.seats().collect();
+    for seat in seats {
+        app.stylus.add_seat(seat, &qh);
+    }
     app.text_input.bind_panel_feedback(&globals, &qh);
     app.dmabuf_state.get_default_feedback(&qh)?;
     while app.feedback.is_none() || app.host_canvas_size().is_none() {

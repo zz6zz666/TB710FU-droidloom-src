@@ -17,6 +17,8 @@ namespace android {
 namespace {
 // Registration and task-publication Binder calls borrow this ownership. Input
 // events use the Rust worker's existing callback and never touch the registry.
+// The host reads this guest capability before sending the optional stylus record.
+[[gnu::used, gnu::retain]] constexpr char kStylusWire[] = "DROIDLOOM_STYLUS_WIRE=1;";
 std::mutex gManagersLock;
 std::map<InputManager*, std::shared_ptr<DroidloomInput>> gManagers;
 }
@@ -48,12 +50,18 @@ void DroidloomInput::unregisterManager(InputManager* manager) {
 struct DroidloomInputPointer { int32_t id; float x, y, pressure; };
 struct DroidloomInputEvent {
     int32_t kind, display, action, keyCode, scanCode, meta, repeat, flags, count;
+    uint32_t stylusIds;
+    int32_t actionButton, buttonState;
+    float tilt, orientation, distance;
+    int32_t toolType;
     uint64_t downTime, eventTime, serial;
     DroidloomInputPointer pointers[32];
     float verticalScroll, horizontalScroll;
 };
-static_assert(sizeof(DroidloomInputEvent) == 584);
-static_assert(offsetof(DroidloomInputEvent, downTime) == 40);
+static_assert(sizeof(DroidloomInputEvent) == 608);
+static_assert(offsetof(DroidloomInputEvent, stylusIds) == 36);
+static_assert(offsetof(DroidloomInputEvent, actionButton) == 40);
+static_assert(offsetof(DroidloomInputEvent, downTime) == 64);
 extern "C" void* droidloom_input_create(uintptr_t,
         bool (*)(uintptr_t, const DroidloomInputEvent*, uintptr_t), bool (*)(uintptr_t, bool),
         bool (*)(uintptr_t, uint32_t, uint32_t, int32_t, uintptr_t));
@@ -199,15 +207,29 @@ bool DroidloomInput::inject(uintptr_t context, const DroidloomInputEvent* event,
         std::array<PointerProperties, 32> properties{};
         std::array<PointerCoords, 32> coords{};
         for (int32_t i = 0; i < event->count; ++i) {
+            const bool stylus = (event->stylusIds & (uint32_t{1} << event->pointers[i].id)) != 0;
             properties[i].id = event->pointers[i].id;
-            properties[i].toolType = ToolType::FINGER;
+            properties[i].toolType = stylus
+                    ? (event->toolType == 4 ? ToolType::ERASER : ToolType::STYLUS)
+                    : ToolType::FINGER;
             coords[i].setAxisValue(AMOTION_EVENT_AXIS_X, event->pointers[i].x);
             coords[i].setAxisValue(AMOTION_EVENT_AXIS_Y, event->pointers[i].y);
             coords[i].setAxisValue(AMOTION_EVENT_AXIS_PRESSURE, event->pointers[i].pressure);
-            coords[i].setAxisValue(AMOTION_EVENT_AXIS_SIZE, 1.0f);
+            if (stylus) {
+                coords[i].setAxisValue(AMOTION_EVENT_AXIS_ORIENTATION, event->orientation);
+                coords[i].setAxisValue(AMOTION_EVENT_AXIS_TILT, event->tilt);
+                coords[i].setAxisValue(AMOTION_EVENT_AXIS_DISTANCE, event->distance);
+                coords[i].setAxisValue(AMOTION_EVENT_AXIS_SIZE, 0.0f);
+            } else {
+                coords[i].setAxisValue(AMOTION_EVENT_AXIS_SIZE, 1.0f);
+            }
         }
-        motion.initialize(ids.nextId(), 0, AINPUT_SOURCE_TOUCHSCREEN, ui::LogicalDisplayId{event->display},
-                {}, event->action, 0, ftl::Flags<MotionFlag>(event->flags), 0, 0, 0, MotionClassification::NONE,
+        const uint32_t source = event->stylusIds != 0
+                ? (AINPUT_SOURCE_TOUCHSCREEN | AINPUT_SOURCE_STYLUS)
+                : AINPUT_SOURCE_TOUCHSCREEN;
+        motion.initialize(ids.nextId(), 0, source, ui::LogicalDisplayId{event->display},
+                {}, event->action, event->actionButton, ftl::Flags<MotionFlag>(event->flags),
+                0, event->meta, event->buttonState, MotionClassification::NONE,
                 ui::Transform{}, 1.0f, 1.0f, AMOTION_EVENT_INVALID_CURSOR_POSITION,
                 AMOTION_EVENT_INVALID_CURSOR_POSITION, ui::Transform{}, event->downTime,
                 event->eventTime, event->count, properties.data(), coords.data());

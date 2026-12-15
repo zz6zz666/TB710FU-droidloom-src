@@ -118,6 +118,16 @@ touch gesture. A wheel notch, or its high-resolution fraction, is one Android
 notch; a touchpad moves content as far as the fingers move, 64 dp per notch at
 the task's density.
 
+A Wayland `zwp_tablet_v2` tool reaches Android as a stylus contact when the
+compositor advertises `zwp_tablet_manager_v2` and the installed guest
+`libinputflinger.so` carries `DROIDLOOM_STYLUS_WIRE=1;`. The presenter forwards
+hover, tip contact, pressure, distance, tilt, rotation, tool type (stylus or
+eraser) and buttons in a 64-byte `KIND_STYLUS` direct-input record. The native
+input engine emits Android stylus sources and axes, including hover and button
+actions, and preserves per-contact state across rejected moves and `CANCEL`
+recovery. Without the tablet manager, or when the guest library lacks the
+marker, stylus events fall back to pressure-bearing touch records.
+
 ## Wayland and Denial
 
 The presenter requires `xdg-shell` and `linux-dmabuf` v4 feedback. Without
