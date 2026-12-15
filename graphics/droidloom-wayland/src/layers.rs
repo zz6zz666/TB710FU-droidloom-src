@@ -102,7 +102,9 @@ struct View {
     surface: wl_surface::WlSurface,
     role: wl_subsurface::WlSubsurface,
     viewport: WpViewport,
-    alpha: WpAlphaModifierSurfaceV1,
+    /// Present only when the compositor implements `wp_alpha_modifier_v1`.
+    /// A scene whose layers are all fully opaque needs no modifier.
+    alpha: Option<WpAlphaModifierSurfaceV1>,
     placement: Option<crate::exact_placement::DenialExactPlacementV1>,
     sync: Option<WpLinuxDrmSyncobjSurfaceV1>,
     content: Option<Content>,
@@ -287,7 +289,9 @@ impl Drop for View {
         if let Some(sync) = self.sync.take() {
             sync.destroy();
         }
-        self.alpha.destroy();
+        if let Some(alpha) = self.alpha.take() {
+            alpha.destroy();
+        }
         if let Some(placement) = self.placement.take() {
             placement.destroy();
         }
@@ -1268,8 +1272,9 @@ fn carrier(
 impl App {
     fn layer_config(&self, object: TaskObjectId) -> Option<[u32; 6]> {
         let task = self.tasks.get(&object)?;
-        let enabled =
-            self.layer_globals.alpha.is_some() && task.accepts_present() && !task.suspended;
+        // A compositor without wp_alpha_modifier_v1 still gets direct layers;
+        // only a scene with a partially transparent layer is turned down.
+        let enabled = task.accepts_present() && !task.suspended;
         // The grid submit_layer_scene checks edges against; none where the
         // compositor places layers on any task pixel.
         let (logical_width, logical_height) = if self.layer_globals.placement.is_some() {
@@ -2245,8 +2250,10 @@ impl App {
             Some("colour descriptions pending")
         } else if stream.staged.failed() {
             Some("staging failed")
-        } else if self.layer_globals.alpha.is_none() {
-            Some("no alpha modifier")
+        } else if self.layer_globals.alpha.is_none()
+            && stream.staged.layers().iter().any(|(l, _)| l.alpha != u32::MAX)
+        {
+            Some("a layer needs an alpha modifier")
         } else if !task.accepts_present() {
             Some("the task does not present")
         } else if task.suspended {
@@ -2326,9 +2333,9 @@ impl App {
                     })
                 );
             }
-            // Off-grid edges or a missing alpha global refuse the arrangement
-            // itself; anything else may pass with the next scene.
-            let code = if !exact_geometry || !colours_ready || self.layer_globals.alpha.is_none() {
+            // Off-grid edges refuse the arrangement itself; a scene that needs
+            // an alpha modifier the compositor lacks may pass with the next scene.
+            let code = if !exact_geometry || !colours_ready {
                 wire::SCENE_UNPLACEABLE
             } else {
                 wire::SCENE_RETRY
@@ -2583,12 +2590,11 @@ impl App {
                     .get_subsurface(&surface, &root, qh, ());
                 role.set_sync();
                 let viewport = self.viewporter.get_viewport(&surface, qh, ());
-                let alpha =
-                    self.layer_globals
-                        .alpha
-                        .as_ref()
-                        .unwrap()
-                        .get_surface(&surface, qh, ());
+                let alpha = self
+                    .layer_globals
+                    .alpha
+                    .as_ref()
+                    .map(|global| global.get_surface(&surface, qh, ()));
                 let sync = None;
                 let timeline = self
                     .frame_timeline_manager
@@ -2661,7 +2667,9 @@ impl App {
                             let [x, y, w, h] = geometry.pixels;
                             placement.set_rectangle(x, y, w, h, width, height);
                         }
-                        v.alpha.set_multiplier(geometry.alpha);
+                        if let Some(alpha) = v.alpha.as_ref() {
+                            alpha.set_multiplier(geometry.alpha);
+                        }
                         if geometry.opaque {
                             let r = Region::new(&self.compositor)?;
                             r.add(0, 0, dw, dh);
