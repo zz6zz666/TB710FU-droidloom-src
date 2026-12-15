@@ -201,7 +201,9 @@ buffer-backed path. The private bridge is version 4; SurfaceFlinger and Composer
 must be updated together.
 
 `persist.vendor.droidloom.direct_layers=false` selects composition fallback for
-all tasks. Missing host alpha-modifier support also selects fallback. Existing
+all tasks. A compositor without alpha-modifier support still gets direct layers
+for scenes whose layers are all fully opaque; a scene with a partially
+transparent layer is composed for that frame and may ask again. Existing
 host targets remain subject to the original configure and release rules.
 SurfaceFlinger reads these switches once, at its first frame; a change takes a
 Droidloom restart.

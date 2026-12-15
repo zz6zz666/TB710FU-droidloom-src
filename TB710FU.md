@@ -20,7 +20,9 @@ Lenovo TB710FU（SM8650，Ubuntu 26.04 arm64，GNOME 50 Wayland）上使用的 D
 | `c3a6ba7` | droidloom: forward complete stylus state to Android |
 | `d1299e0` | droidloom-input: receive 64-byte stylus records |
 | `fa9d664` | droidloom-update: trim framework-build for ARM64 stylus rebuilds |
+| `0ce4c4e` | TB710FU: document release 66 customizations and rebuild workflow |
 | `5c60751` | identity: allow an identity override file for cells |
+| `7239331` | TB710FU: replay Xiaomi Pad 8 Pro cell identity as configuration |
 
 标题栏部分（88a6118–1a9a837）与 `D:\TB710FU-droidloom\tb-android-window-controls-backup-2026-12-14`
 记录一致。手写笔部分（3351420–d1299e0）把 Linux Wayland `zwp_tablet_v2` 事件完整接到
@@ -117,10 +119,31 @@ PY
 `ro.build.characteristics=tablet` 不会带来左右分栏；平行视界是系统级功能，Droidloom
 未提供。原记录中的输入法合成问题不属于机型身份改动。
 
+## 已验证（2026-12-15）
+
+- 身份覆盖：按上述流程构建并安装 `droidloom-supervisor`、`/etc/droidloom/identity.conf`
+  （`b23bfb26325fcfdbb4fa95f8afbcb447b03726bfdc3ca36461687258ec1f0559`），新建
+  `host-storage-20261215` 并把 `cell.json` 的 `data_dir` 指向它（旧
+  `host-storage-20261214-66` 保留）。重启后 Android `getprop`：`ro.product.brand`/
+  `ro.product.manufacturer`=`Xiaomi`、`ro.product.model`=`25091RP04C`、
+  `ro.product.device`/`ro.product.name`=`piano`、`ro.product.board`=`sun`、
+  `ro.product.marketname`=`Xiaomi Pad 8 Pro`、`ro.build.characteristics`=`tablet`、
+  `ro.build.fingerprint`=`Xiaomi/piano/piano:17/CP2A.260605.016/15885347:user/release-keys`；
+  user 0 为 `RUNNING_UNLOCKED`，无 `INVALID_KEY_BLOB`。
+- 直接图层：`com.newskyer.draw` PadActivity 笔迹期间 `Droidloom frame lane 4 for layer 75`
+  生效；开启 trace 后宿主统计 `lane_frame_presented=41`、`lane_frame_discarded=3`，
+  Android `timing_sf_fallback_render` 仅 7 次且全在绘制前（1097.8–1104.3s，绘制在
+  1108.1/1110.2s 起）。书架页仍因 `an edge off the host's pixel grid` 回退合成。
+  transform=3（mutter 73c65007 已部署）：`Page flip failed=0`、内核
+  `invalid damage clip=0`，旋转后重新授予 lane 5（`from frame 1003`），第二笔
+  `lane_frame_presented=22`、`lane_frame_discarded=1`、无回退渲染；transform 已恢复 0。
+
 ## 归档产物
 
-对应的可部署文件与说明归档在
-`D:\TB710FU-droidloom\tb-android-stylus-backup-2026-12-15\`：
+早期产物归档在 `D:\TB710FU-droidloom\tb-android-stylus-backup-2026-12-15\`；2026-12-15
+重新构建的宿主、supervisor、mutter 补丁库与身份配置在
+`D:\TB710FU-droidloom\tb-system-image-artifacts-2026-12-15\`（见其 `README.md`）。
+上一段所述 `libinputflinger.so` 与 `presenter/droidloom-wayland-66-stylus` 位于旧归档：
 
 - `libinputflinger.so`：SHA-256 `828c46426d8e85137ae4507ddc1b7d02cd90a58e45c90b0ad4cb686059794242`，
   平板部署路径 `/usr/lib/droidloom/runtime/lib64/libinputflinger.so`。
@@ -133,14 +156,52 @@ PY
 
 ## 重新构建
 
-### 宿主端 droidloom-wayland
+### 宿主端 droidloom-wayland 与 droidloom-supervisor（WSL 交叉编译，勿在平板编译）
 
-在工作树根目录（`vendor/` 为 `cargo vendor` 的依赖副本，约 213MB）：
+在 WSL（Ubuntu 26.04 x86_64）交叉构建 aarch64 产物。WSL 需有 rustup 工具链 1.93.0
+（`minimal` + `clippy`/`rustfmt`，目标 `aarch64-unknown-linux-gnu`）、
+`aarch64-linux-gnu-gcc` 15，以及带 pkg-config 文件的 arm64 sysroot（本次用
+`/root/mutter-sysroot`，由 `dpkg-deb -x` 解包的 arm64 deb 组成）。可复用脚本：
+`D:\TB710FU-droidloom\tb-system-image-artifacts-2026-12-15\build\{setup-rust.sh,build-droidloom.sh}`。
 
 ```bash
-cargo build --offline --locked --release -p droidloom-wayland -j 2
-install -m0755 target/release/droidloom-wayland /usr/bin/droidloom-wayland
+export PATH=/root/.cargo/bin:$PATH
+SYSROOT=/root/mutter-sysroot
+rm -rf /root/dl-src && mkdir -p /root/dl-src
+cp -a /mnt/d/TB710FU-fixes/TB710FU-droidloom-src/. /root/dl-src/
+rm -rf /root/dl-src/.git /root/dl-src/target
+cd /root/dl-src
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
+export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
+export PKG_CONFIG_SYSROOT_DIR=$SYSROOT
+export PKG_CONFIG_LIBDIR=$SYSROOT/usr/lib/aarch64-linux-gnu/pkgconfig:$SYSROOT/usr/share/pkgconfig
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=--sysroot=$SYSROOT"
+cargo build --locked --release --target aarch64-unknown-linux-gnu \
+  -p droidloom-wayland --bin droidloom-wayland \
+  -p droidloom-supervisor --bin droidloom-supervisor -j 4
+install -m0755 target/aarch64-unknown-linux-gnu/release/droidloom-wayland /usr/bin/droidloom-wayland
+install -m0755 target/aarch64-unknown-linux-gnu/release/droidloom-supervisor /usr/bin/droidloom-supervisor
 ```
+
+2026-12-15 用该流程从 `7239331` 构建：`droidloom-wayland` SHA-256
+`8918bcd9f6ab31b9d3af9a64bfd376bca0b2243972860691f0bb306275312d82`（含本分支标题栏/
+手写笔与下方“无 alpha modifier 的直接图层”修改），`droidloom-supervisor` SHA-256
+`aeebbe0b9e18e299c4c22790385f3870f212e6e3d5006e620ada350a997e0eff`（含机型身份覆盖）。
+旧产物归档：`D:\TB710FU-droidloom\tb-system-image-artifacts-2026-12-15\droidloom\`。
+
+### 无 alpha modifier 的直接图层（2026-12-15，工作区修改，尚未提交）
+
+mutter 50.1 未实现 `wp_alpha_modifier_v1`。此前 `graphics/droidloom-wayland/src/layers.rs`
+在宿主绑不到该全局对象时把每个任务的 `layer_config()` 降级为仅 `CONFIG_EVENTS`，
+SurfaceFlinger 于是对全部任务走合成回退（`composes: no configuration`）。
+现改为：`layer_config()` 只要任务可呈现且未挂起就声明支持直接图层；`View.alpha` 变为
+`Option`，只有合成器提供 alpha modifier 时才创建；场景中若存在 `alpha != u32::MAX` 的层
+而宿主没有 alpha modifier，仅该场景以 `SCENE_RETRY`（-11）拒绝，下一帧可重试。
+全不透明层（常见应用场景、画布笔迹）因此在 GNOME 下可走直接图层/帧通道（`frame lane`）；
+但 GNOME 没有 `denial-exact-placement-v1`，层边不在逻辑像素网格上时仍回退
+（logcat `composes: an edge off the host's pixel grid` / `moving after composition`）。
+补丁见归档 `droidloom/patches/0011-...patch` 与 `docs/architecture.md` 同步说明。
 
 ### Android 侧 libinputflinger.so（WSL Ubuntu builder 工作区）
 
