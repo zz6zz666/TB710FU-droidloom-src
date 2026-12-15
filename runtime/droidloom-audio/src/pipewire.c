@@ -63,7 +63,7 @@ static void param_changed(void *opaque, uint32_t id, const struct spa_pod *param
         spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
             SPA_PARAM_BUFFERS_buffers, SPA_POD_Int(POOL),
             SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1),
-            SPA_PARAM_BUFFERS_size, SPA_POD_Int(p->bytes),
+            SPA_PARAM_BUFFERS_size, SPA_POD_Int(p->direction == 2 ? 8192 * p->channels * 2 : p->bytes),
             SPA_PARAM_BUFFERS_stride, SPA_POD_Int(p->channels * 2),
             SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int(1 << SPA_DATA_MemFd))
     };
@@ -81,12 +81,14 @@ static void add_buffer(void *opaque, struct pw_buffer *buffer) {
         return;
     }
     struct spa_data *d = &buffer->buffer->datas[0];
-    d->type = SPA_DATA_MemFd;
-    d->flags = SPA_DATA_FLAG_READWRITE;
-    d->fd = p->fds[slot];
-    d->mapoffset = 0;
-    d->maxsize = p->bytes;
-    d->data = p->samples[slot];
+    if (p->direction == 1) {
+        d->type = SPA_DATA_MemFd;
+        d->flags = SPA_DATA_FLAG_READWRITE;
+        d->fd = p->fds[slot];
+        d->mapoffset = 0;
+        d->maxsize = p->bytes;
+        d->data = p->samples[slot];
+    }
     p->buffers[slot] = buffer;
     buffer->user_data = (void *)(uintptr_t)(slot + 1);
     bool complete = true;
@@ -196,7 +198,8 @@ int dl_pw_open(uint32_t direction, uint32_t rate, uint32_t channels, uint32_t by
     // Refill when a buffer is recycled, before the queue empties. The bounded
     // producer otherwise sleeps until an underrun asks for more data.
     int result = pw_stream_connect(p->stream, direction == 1 ? PW_DIRECTION_OUTPUT : PW_DIRECTION_INPUT,
-        PW_ID_ANY, PW_STREAM_FLAG_AUTOCONNECT | allocate |
+        PW_ID_ANY, PW_STREAM_FLAG_AUTOCONNECT |
+        (direction == 2 ? PW_STREAM_FLAG_MAP_BUFFERS : allocate) |
         PW_STREAM_FLAG_ASYNC | PW_STREAM_FLAG_EARLY_PROCESS | PW_STREAM_FLAG_INACTIVE, params, 1);
     if (result < 0) { dl_pw_destroy(p); return result; }
     result = pw_thread_loop_start(p->loop);
@@ -253,7 +256,13 @@ int dl_pw_acquire(struct dl_pw *p, uint32_t requested, struct dl_region *region)
                 room = time.queued + time.buffered <= period;
             }
         }
-        if (room && (b = next_buffer(p)) != NULL) break;
+        if (room && (b = next_buffer(p)) != NULL) {
+            if (p->direction == 2 && !b->buffer->datas[0].chunk->size) {
+                // An empty startup quantum has no samples to hand to Android.
+                pw_stream_queue_buffer(p->stream, b);
+                b = NULL;
+            } else break;
+        }
         if (pw_thread_loop_timed_wait_full(p->loop, &deadline) < 0) { result = ETIMEDOUT; break; }
     }
     if (p->error) result = p->error;
@@ -287,8 +296,8 @@ int dl_pw_acquire(struct dl_pw *p, uint32_t requested, struct dl_region *region)
             }
             if (p->direction == 2 && !p->capture_buffer) {
                 if ((d->chunk->stride && d->chunk->stride != (int32_t)stride) ||
-                        d->chunk->size % stride || offset % stride || offset > p->bytes ||
-                        count > (p->bytes - offset) / stride) result = EPROTO;
+                        d->chunk->size % stride || !d->data || offset % stride || offset > d->maxsize ||
+                        count > (d->maxsize - offset) / stride) result = EPROTO;
                 else {
                     p->capture_buffer = b;
                     p->capture_offset = offset;
@@ -300,6 +309,12 @@ int dl_pw_acquire(struct dl_pw *p, uint32_t requested, struct dl_region *region)
             // those to a graph quantum makes AudioFlinger repeatedly sleep
             // between partial writes. Return the caller's bounded pool credit.
             if (count > requested) count = requested;
+            if (p->direction == 2 && !result && count && count <= p->bytes / stride) {
+                // The physical graph may deliver more frames in a period than
+                // Android maps in a slot. Export only this bounded credit.
+                memcpy(p->samples[slot], (const uint8_t *)d->data + offset, count * stride);
+                offset = 0;
+            }
             if (offset % stride || offset > p->bytes || count > (p->bytes - offset) / stride || !count)
                 result = EPROTO;
             else if (!result) {
@@ -378,6 +393,7 @@ int dl_pw_submit(struct dl_pw *p, uint32_t slot, uint32_t frames) {
             p->capture_offset += frames * p->channels * 2;
             if (!p->capture_left) {
                 result = pw_stream_queue_buffer(p->stream, b);
+                if (result > 0) result = 0;
                 p->capture_buffer = NULL;
             }
         }
