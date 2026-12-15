@@ -13,7 +13,7 @@ use droidloom_window_policy::LogicalSize;
 use sctk_adwaita::{AdwaitaFrame, FrameConfig};
 use smithay_client_toolkit::compositor::CompositorState;
 use smithay_client_toolkit::reexports::csd_frame::{
-    CursorIcon, DecorationsFrame, FrameAction, FrameClick, ResizeEdge,
+    CursorIcon, DecorationsFrame, FrameAction, FrameClick, ResizeEdge, WindowState,
 };
 use smithay_client_toolkit::seat::pointer::{
     BTN_LEFT, BTN_RIGHT, PointerData, PointerEvent, PointerEventKind, ThemeSpec, ThemedPointer,
@@ -81,27 +81,66 @@ impl TitleBars {
         .inspect_err(|error| eprintln!("Droidloom: no title bar: {error}"))
         .ok()?;
         frame.set_title(title);
-        Some(TitleBar { frame, shown: None })
+        Some(TitleBar {
+            frame,
+            shown: None,
+            hide_bar: false,
+        })
     }
 }
+
+/// How close to the output's height a window must be to count as full height.
+const FULL_HEIGHT_MARGIN: u32 = 40;
 
 pub struct TitleBar {
     frame: AdwaitaFrame<App>,
     /// The content size and scale the frame was laid out for.
     shown: Option<(LogicalSize, u32)>,
+    /// The title bar is currently hidden.
+    hide_bar: bool,
 }
 
 impl TitleBar {
     /// What is left for Android of a size the compositor gave the window.
-    pub fn content(&mut self, configure: &WindowConfigure) -> (Option<u32>, Option<u32>) {
+    pub fn content(
+        &mut self,
+        configure: &WindowConfigure,
+        canvas_height: u32,
+    ) -> (Option<u32>, Option<u32>) {
         self.frame.update_wm_capabilities(configure.capabilities);
         self.frame.update_state(configure.state);
+        self.sync_visibility(configure, canvas_height);
         let (width, height) = configure.new_size;
         let height = height.map(|height| self.frame.subtract_borders(NonZeroU32::MIN, height).1);
         (
             width.map(NonZeroU32::get),
             height.map(|height| height.map_or(1, NonZeroU32::get)),
         )
+    }
+
+    /// A maximized window, and one that spans the work area's full height,
+    /// belong to Android alone: no title bar and no border around them.
+    fn sync_visibility(&mut self, configure: &WindowConfigure, canvas_height: u32) {
+        let full_height = canvas_height > 0
+            && configure
+                .new_size
+                .1
+                .is_some_and(|height| {
+                    height.get() >= canvas_height.saturating_sub(FULL_HEIGHT_MARGIN)
+                });
+        let hide = configure.state.contains(WindowState::MAXIMIZED) || full_height;
+        if hide != self.hide_bar {
+            self.hide_bar = hide;
+            let mut config = FrameConfig::auto();
+            config.hide_titlebar = hide;
+            config.hide_border = hide;
+            self.frame.set_config(config);
+            // Relayout alone leaves the border's old pixels on its surface.
+            // Drop the decorations outright when hiding, and recreate them
+            // when the window becomes a normal window again.
+            self.frame.set_hidden(hide);
+            self.shown = None;
+        }
     }
 
     pub fn bounds(&self, (width, height): (u32, u32)) -> (u32, u32) {
@@ -118,8 +157,10 @@ impl TitleBar {
                 return;
             };
             self.shown = Some((size, scale_120));
-            self.frame.set_scaling_factor(f64::from(scale_120) / 120.0);
-            self.frame.resize(width, height);
+            if !self.hide_bar {
+                self.frame.set_scaling_factor(f64::from(scale_120) / 120.0);
+                self.frame.resize(width, height);
+            }
         }
         let (x, y) = self.frame.location();
         let (width, height) = self.frame.add_borders(size.width, size.height);
@@ -130,7 +171,10 @@ impl TitleBar {
     }
 
     fn redraw(&mut self) {
-        if self.shown.is_some() && self.frame.is_dirty() {
+        // Redraw on every configure, not only when dirty: a window that comes
+        // back from the overview or the dock keeps a stale, blank frame
+        // otherwise.
+        if self.shown.is_some() && !self.hide_bar {
             self.frame.draw();
         }
     }

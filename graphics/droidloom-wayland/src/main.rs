@@ -3224,10 +3224,11 @@ impl WindowHandler for App {
         let package = task.package.clone();
         let previous = task.resize.logical_size(task.logical_size);
         let mut bounds = configure.suggested_bounds;
+        let canvas_height = self.host_logical_canvas_size().map_or(0, |size| size.height);
         let (requested_width, requested_height) =
             match self.tasks.get_mut(&object).and_then(|task| task.title_bar.as_mut()) {
                 Some(bar) => {
-                    let content = bar.content(&configure);
+                    let content = bar.content(&configure, canvas_height);
                     bounds = bounds.map(|bounds| bar.bounds(bounds));
                     content
                 }
