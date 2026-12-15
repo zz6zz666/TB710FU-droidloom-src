@@ -23,6 +23,7 @@ Lenovo TB710FU（SM8650，Ubuntu 26.04 arm64，GNOME 50 Wayland）上使用的 D
 | `0ce4c4e` | TB710FU: document release 66 customizations and rebuild workflow |
 | `5c60751` | identity: allow an identity override file for cells |
 | `7239331` | TB710FU: replay Xiaomi Pad 8 Pro cell identity as configuration |
+| `8c19bab` | droidloom-wayland: keep direct layers without wp_alpha_modifier_v1 |
 
 标题栏部分（88a6118–1a9a837）与 `D:\TB710FU-droidloom\tb-android-window-controls-backup-2026-12-14`
 记录一致。手写笔部分（3351420–d1299e0）把 Linux Wayland `zwp_tablet_v2` 事件完整接到
@@ -137,6 +138,13 @@ PY
   transform=3（mutter 73c65007 已部署）：`Page flip failed=0`、内核
   `invalid damage clip=0`，旋转后重新授予 lane 5（`from frame 1003`），第二笔
   `lane_frame_presented=22`、`lane_frame_discarded=1`、无回退渲染；transform 已恢复 0。
+- mutter 与系统升级共存：对 `/usr/lib/aarch64-linux-gnu/libmutter-18.so.0.0.0` 添加本地
+  diversion 到 `/usr/lib/aarch64-linux-gnu/mutter-18/libmutter-18.so.0.0.0.distrib`
+  （`dpkg-divert --local --no-rename --divert ... --add ...`）；mutter 包已升级到
+  `50.1-0ubuntu2.6`，同版本重装验证官方库只写入 `.distrib`，真实路径仍是补丁库
+  （SHA-256 `e7a2e56489261bca7a99d6f058ca732c9c44de18d7bb9cd0f09a078ff740e408`），
+  `libmutter-18.so.0` 仍指向 `.so.0.0.0`，`ldconfig -p` 解析到补丁库；
+  `ldconfig` 不扫描 `mutter-18/`，避免同目录 `.distrib` 被选为 SONAME 目标。
 
 ## 归档产物
 
@@ -184,13 +192,14 @@ install -m0755 target/aarch64-unknown-linux-gnu/release/droidloom-wayland /usr/b
 install -m0755 target/aarch64-unknown-linux-gnu/release/droidloom-supervisor /usr/bin/droidloom-supervisor
 ```
 
-2026-12-15 用该流程从 `7239331` 构建：`droidloom-wayland` SHA-256
+2026-12-15 用该流程以 `7239331` 加工作区直接图层修改（随后提交为 `8c19bab`）构建：
+`droidloom-wayland` SHA-256
 `8918bcd9f6ab31b9d3af9a64bfd376bca0b2243972860691f0bb306275312d82`（含本分支标题栏/
 手写笔与下方“无 alpha modifier 的直接图层”修改），`droidloom-supervisor` SHA-256
 `aeebbe0b9e18e299c4c22790385f3870f212e6e3d5006e620ada350a997e0eff`（含机型身份覆盖）。
 旧产物归档：`D:\TB710FU-droidloom\tb-system-image-artifacts-2026-12-15\droidloom\`。
 
-### 无 alpha modifier 的直接图层（2026-12-15，工作区修改，尚未提交）
+### 无 alpha modifier 的直接图层（2026-12-15，提交 `8c19bab`）
 
 mutter 50.1 未实现 `wp_alpha_modifier_v1`。此前 `graphics/droidloom-wayland/src/layers.rs`
 在宿主绑不到该全局对象时把每个任务的 `layer_config()` 降级为仅 `CONFIG_EVENTS`，
@@ -201,7 +210,7 @@ SurfaceFlinger 于是对全部任务走合成回退（`composes: no configuratio
 全不透明层（常见应用场景、画布笔迹）因此在 GNOME 下可走直接图层/帧通道（`frame lane`）；
 但 GNOME 没有 `denial-exact-placement-v1`，层边不在逻辑像素网格上时仍回退
 （logcat `composes: an edge off the host's pixel grid` / `moving after composition`）。
-补丁见归档 `droidloom/patches/0011-...patch` 与 `docs/architecture.md` 同步说明。
+补丁见归档 `droidloom/patches/0011-*.patch` 与 `docs/architecture.md` 同步说明。
 
 ### Android 侧 libinputflinger.so（WSL Ubuntu builder 工作区）
 
@@ -272,6 +281,7 @@ runuser -u zz6zz666 -- env XDG_RUNTIME_DIR=/run/user/1000 \
 
 ## 已知限制
 
-- Android 侧在屏幕旋转、半屏、窗口模式下曾反馈笔坐标映射错位；本分支截至 `tb710fu-66`
-  未包含针对该问题的修复，使用时需实测确认。
+- Android 侧在屏幕旋转（含 270°/transform=3）、半屏、窗口模式下的笔坐标映射已修复并实测正常
+  （用户 2026-12-15 复测确认；2026-12-15 也在 mutter 73c65007 + 直接图层补丁下复测了
+  transform=3 绘制）。
 - 手写笔振动（haptic）由 `D:\TB710FU-droidloom\pen-toolkit` 独立处理，不在本仓库。
