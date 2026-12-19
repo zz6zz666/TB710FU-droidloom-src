@@ -8,6 +8,7 @@
 #include <pipewire/pipewire.h>
 #include <spa/param/audio/format-utils.h>
 #include <spa/param/buffers.h>
+#include <spa/param/props.h>
 
 #define POOL 4
 struct dl_pw {
@@ -210,6 +211,25 @@ int dl_pw_open(uint32_t direction, uint32_t rate, uint32_t channels, uint32_t by
     while (p->state < PW_STREAM_STATE_PAUSED && !p->error) {
         result = pw_thread_loop_timed_wait_full(p->loop, &deadline);
         if (result < 0) { p->error = ETIMEDOUT; break; }
+    }
+    if (!p->error && p->channels <= 8) {
+        // The stream adapter starts SPA_PROP_volume at 0.05 when the client
+        // leaves Props unset, which silently attenuates this stream by ~26 dB
+        // even though WirePlumber reports channelVolumes as 100%. Keep the
+        // broker's stream at unity; host sink volume remains the only user
+        // volume control.
+        uint8_t props_storage[512];
+        struct spa_pod_builder props_builder = SPA_POD_BUILDER_INIT(props_storage, sizeof(props_storage));
+        float volumes[8];
+        for (uint32_t i = 0; i < p->channels; i++) volumes[i] = 1.0f;
+        const struct spa_pod *props_params[] = {
+            spa_pod_builder_add_object(&props_builder, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props,
+                SPA_PROP_volume, SPA_POD_Float(1.0f),
+                SPA_PROP_mute, SPA_POD_Bool(false),
+                SPA_PROP_channelVolumes, SPA_POD_Array(sizeof(float), SPA_TYPE_Float, p->channels, volumes))
+        };
+        result = pw_stream_update_params(p->stream, props_params, 1);
+        if (result < 0) p->error = -result;
     }
     result = p->error;
     pw_thread_loop_unlock(p->loop);
